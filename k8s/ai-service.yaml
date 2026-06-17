@@ -1,0 +1,551 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scalable-ai-service-temperature
+  namespace: scalable-weather-app
+  labels:
+    app: scalable-ai-service-temperature
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scalable-ai-service-temperature
+  template:
+    metadata:
+      labels:
+        app: scalable-ai-service-temperature
+    spec:
+      containers:
+        - name: scalable-weather-app-ai-service-temperature
+          image: scalable-weather-app/ai-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8010
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: DB_DIR
+              value: "/app/shared_db"
+            - name: ML_HOST
+              value: "scalable-ml-service"
+            - name: ML_PORT
+              value: "8000"
+            - name: RUN_BACKGROUND_CRAWLER
+              value: "false"
+            - name: INSIGHT_TYPE
+              value: "temperature"
+            - name: TORCH_THREADS
+              value: "__AI_TORCH_THREADS__"
+          volumeMounts:
+            - name: ai-shared-db
+              mountPath: /app/shared_db
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "512Mi"
+            limits:
+              cpu: "__AI_CPU_LIMIT__"
+              memory: "__AI_MEM_LIMIT__"
+      volumes:
+        - name: ai-shared-db
+          hostPath:
+            path: __WORKSPACE_ROOT__/models/ai-service
+            type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scalable-ai-service-temperature
+  namespace: scalable-weather-app
+spec:
+  ports:
+    - port: 8010
+      targetPort: 8010
+  selector:
+    app: scalable-ai-service-temperature
+  type: ClusterIP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scalable-ai-service-humidity
+  namespace: scalable-weather-app
+  labels:
+    app: scalable-ai-service-humidity
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scalable-ai-service-humidity
+  template:
+    metadata:
+      labels:
+        app: scalable-ai-service-humidity
+    spec:
+      containers:
+        - name: scalable-weather-app-ai-service-humidity
+          image: scalable-weather-app/ai-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8010
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: DB_DIR
+              value: "/app/shared_db"
+            - name: ML_HOST
+              value: "scalable-ml-service"
+            - name: ML_PORT
+              value: "8000"
+            - name: RUN_BACKGROUND_CRAWLER
+              value: "false"
+            - name: INSIGHT_TYPE
+              value: "humidity"
+            - name: TORCH_THREADS
+              value: "__AI_TORCH_THREADS__"
+          volumeMounts:
+            - name: ai-shared-db
+              mountPath: /app/shared_db
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "512Mi"
+            limits:
+              cpu: "__AI_CPU_LIMIT__"
+              memory: "__AI_MEM_LIMIT__"
+      volumes:
+        - name: ai-shared-db
+          hostPath:
+            path: __WORKSPACE_ROOT__/models/ai-service
+            type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scalable-ai-service-humidity
+  namespace: scalable-weather-app
+spec:
+  ports:
+    - port: 8010
+      targetPort: 8010
+  selector:
+    app: scalable-ai-service-humidity
+  type: ClusterIP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scalable-ai-service-precipitation
+  namespace: scalable-weather-app
+  labels:
+    app: scalable-ai-service-precipitation
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scalable-ai-service-precipitation
+  template:
+    metadata:
+      labels:
+        app: scalable-ai-service-precipitation
+    spec:
+      containers:
+        - name: scalable-weather-app-ai-service-precipitation
+          image: scalable-weather-app/ai-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8010
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: DB_DIR
+              value: "/app/shared_db"
+            - name: ML_HOST
+              value: "scalable-ml-service"
+            - name: ML_PORT
+              value: "8000"
+            - name: RUN_BACKGROUND_CRAWLER
+              value: "false"
+            - name: INSIGHT_TYPE
+              value: "precipitation"
+            - name: TORCH_THREADS
+              value: "__AI_TORCH_THREADS__"
+          volumeMounts:
+            - name: ai-shared-db
+              mountPath: /app/shared_db
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "512Mi"
+            limits:
+              cpu: "__AI_CPU_LIMIT__"
+              memory: "__AI_MEM_LIMIT__"
+      volumes:
+        - name: ai-shared-db
+          hostPath:
+            path: __WORKSPACE_ROOT__/models/ai-service
+            type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scalable-ai-service-precipitation
+  namespace: scalable-weather-app
+spec:
+  ports:
+    - port: 8010
+      targetPort: 8010
+  selector:
+    app: scalable-ai-service-precipitation
+  type: ClusterIP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scalable-ai-service-wind-radiation
+  namespace: scalable-weather-app
+  labels:
+    app: scalable-ai-service-wind-radiation
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scalable-ai-service-wind-radiation
+  template:
+    metadata:
+      labels:
+        app: scalable-ai-service-wind-radiation
+    spec:
+      containers:
+        - name: scalable-weather-app-ai-service-wind-radiation
+          image: scalable-weather-app/ai-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8010
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: DB_DIR
+              value: "/app/shared_db"
+            - name: ML_HOST
+              value: "scalable-ml-service"
+            - name: ML_PORT
+              value: "8000"
+            - name: RUN_BACKGROUND_CRAWLER
+              value: "false"
+            - name: INSIGHT_TYPE
+              value: "wind_radiation"
+            - name: TORCH_THREADS
+              value: "__AI_TORCH_THREADS__"
+          volumeMounts:
+            - name: ai-shared-db
+              mountPath: /app/shared_db
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "512Mi"
+            limits:
+              cpu: "__AI_CPU_LIMIT__"
+              memory: "__AI_MEM_LIMIT__"
+      volumes:
+        - name: ai-shared-db
+          hostPath:
+            path: __WORKSPACE_ROOT__/models/ai-service
+            type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scalable-ai-service-wind-radiation
+  namespace: scalable-weather-app
+spec:
+  ports:
+    - port: 8010
+      targetPort: 8010
+  selector:
+    app: scalable-ai-service-wind-radiation
+  type: ClusterIP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scalable-ai-service-background-temperature
+  namespace: scalable-weather-app
+  labels:
+    app: scalable-ai-service-background-temperature
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scalable-ai-service-background-temperature
+  template:
+    metadata:
+      labels:
+        app: scalable-ai-service-background-temperature
+    spec:
+      containers:
+        - name: scalable-weather-app-ai-service-background-temperature
+          image: scalable-weather-app/ai-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8010
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: DB_DIR
+              value: "/app/shared_db"
+            - name: ML_HOST
+              value: "scalable-ml-service-background"
+            - name: ML_PORT
+              value: "8000"
+            - name: RUN_BACKGROUND_CRAWLER
+              value: "true"
+            - name: INSIGHT_TYPE
+              value: "temperature"
+            - name: TORCH_THREADS
+              value: "__AI_BG_TORCH_THREADS__"
+          volumeMounts:
+            - name: ai-shared-db
+              mountPath: /app/shared_db
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "__AI_BG_CPU_LIMIT__"
+              memory: "__AI_BG_MEM_LIMIT__"
+      volumes:
+        - name: ai-shared-db
+          hostPath:
+            path: __WORKSPACE_ROOT__/models/ai-service
+            type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scalable-ai-service-background-temperature
+  namespace: scalable-weather-app
+spec:
+  ports:
+    - port: 8010
+      targetPort: 8010
+  selector:
+    app: scalable-ai-service-background-temperature
+  type: ClusterIP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scalable-ai-service-background-humidity
+  namespace: scalable-weather-app
+  labels:
+    app: scalable-ai-service-background-humidity
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scalable-ai-service-background-humidity
+  template:
+    metadata:
+      labels:
+        app: scalable-ai-service-background-humidity
+    spec:
+      containers:
+        - name: scalable-weather-app-ai-service-background-humidity
+          image: scalable-weather-app/ai-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8010
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: DB_DIR
+              value: "/app/shared_db"
+            - name: ML_HOST
+              value: "scalable-ml-service-background"
+            - name: ML_PORT
+              value: "8000"
+            - name: RUN_BACKGROUND_CRAWLER
+              value: "true"
+            - name: INSIGHT_TYPE
+              value: "humidity"
+            - name: TORCH_THREADS
+              value: "__AI_BG_TORCH_THREADS__"
+          volumeMounts:
+            - name: ai-shared-db
+              mountPath: /app/shared_db
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "__AI_BG_CPU_LIMIT__"
+              memory: "__AI_BG_MEM_LIMIT__"
+      volumes:
+        - name: ai-shared-db
+          hostPath:
+            path: __WORKSPACE_ROOT__/models/ai-service
+            type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scalable-ai-service-background-humidity
+  namespace: scalable-weather-app
+spec:
+  ports:
+    - port: 8010
+      targetPort: 8010
+  selector:
+    app: scalable-ai-service-background-humidity
+  type: ClusterIP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scalable-ai-service-background-precipitation
+  namespace: scalable-weather-app
+  labels:
+    app: scalable-ai-service-background-precipitation
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scalable-ai-service-background-precipitation
+  template:
+    metadata:
+      labels:
+        app: scalable-ai-service-background-precipitation
+    spec:
+      containers:
+        - name: scalable-weather-app-ai-service-background-precipitation
+          image: scalable-weather-app/ai-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8010
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: DB_DIR
+              value: "/app/shared_db"
+            - name: ML_HOST
+              value: "scalable-ml-service-background"
+            - name: ML_PORT
+              value: "8000"
+            - name: RUN_BACKGROUND_CRAWLER
+              value: "true"
+            - name: INSIGHT_TYPE
+              value: "precipitation"
+            - name: TORCH_THREADS
+              value: "__AI_BG_TORCH_THREADS__"
+          volumeMounts:
+            - name: ai-shared-db
+              mountPath: /app/shared_db
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "__AI_BG_CPU_LIMIT__"
+              memory: "__AI_BG_MEM_LIMIT__"
+      volumes:
+        - name: ai-shared-db
+          hostPath:
+            path: __WORKSPACE_ROOT__/models/ai-service
+            type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scalable-ai-service-background-precipitation
+  namespace: scalable-weather-app
+spec:
+  ports:
+    - port: 8010
+      targetPort: 8010
+  selector:
+    app: scalable-ai-service-background-precipitation
+  type: ClusterIP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scalable-ai-service-background-wind-radiation
+  namespace: scalable-weather-app
+  labels:
+    app: scalable-ai-service-background-wind-radiation
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scalable-ai-service-background-wind-radiation
+  template:
+    metadata:
+      labels:
+        app: scalable-ai-service-background-wind-radiation
+    spec:
+      containers:
+        - name: scalable-weather-app-ai-service-background-wind-radiation
+          image: scalable-weather-app/ai-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8010
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: DB_DIR
+              value: "/app/shared_db"
+            - name: ML_HOST
+              value: "scalable-ml-service-background"
+            - name: ML_PORT
+              value: "8000"
+            - name: RUN_BACKGROUND_CRAWLER
+              value: "true"
+            - name: INSIGHT_TYPE
+              value: "wind_radiation"
+            - name: TORCH_THREADS
+              value: "__AI_BG_TORCH_THREADS__"
+          volumeMounts:
+            - name: ai-shared-db
+              mountPath: /app/shared_db
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "__AI_BG_CPU_LIMIT__"
+              memory: "__AI_BG_MEM_LIMIT__"
+      volumes:
+        - name: ai-shared-db
+          hostPath:
+            path: __WORKSPACE_ROOT__/models/ai-service
+            type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scalable-ai-service-background-wind-radiation
+  namespace: scalable-weather-app
+spec:
+  ports:
+    - port: 8010
+      targetPort: 8010
+  selector:
+    app: scalable-ai-service-background-wind-radiation
+  type: ClusterIP

@@ -8,14 +8,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements.txt .
+COPY pip_cache/ /app/pip_cache/
 
 # Install CPU-only PyTorch.
 # The service runs inference + light fine-tuning on CPU.
 # Full CUDA training is done LOCALLY via train_local.py before this image is built.
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-cache-dir --no-index --find-links /app/pip_cache torch || \
+    pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu --no-deps
+RUN pip install --no-cache-dir --no-index --find-links /app/pip_cache -r requirements.txt || \
+    pip install --no-cache-dir -r requirements.txt --find-links /app/pip_cache
 
-# Install remaining Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+# Clean up pip cache and build dependencies to reduce image size
+RUN rm -rf /app/pip_cache && \
+    apt-get purge -y --auto-remove build-essential && \
+    rm -rf /var/lib/apt/lists/* /tmp/* /root/.cache/pip
 
 # Copy application source files
 COPY app.py model.py train_city.py worldcities.csv ./

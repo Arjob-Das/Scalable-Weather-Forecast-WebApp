@@ -31,6 +31,19 @@ services:
     extra_hosts:
       - "api.open-meteo.com:5.9.98.184"
 
+  scalable-ml-service-background:
+    build: ./ml-service
+    image: scalable-ml-service:latest
+    container_name: weather_ml_service_background
+    environment:
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./ml-service/models:/app/models          # fine-tuned cache + prediction data
+      - ./ml-service/pretrained:/app/pretrained  # updated model weights persist on host
+      - ./ml-service/charts:/app/charts
+    extra_hosts:
+      - "api.open-meteo.com:5.9.98.184"
+
   backend:
     build: ./backend
     image: scalable-backend:latest
@@ -45,14 +58,50 @@ services:
       - DB_PASSWORD=postgres
       - ML_HOST=ml-service
       - ML_PORT=8000
-      - OPENWEATHER_API_KEY=YOUR_OPENWEATHER_API_KEYYOUR_OPENWEATHER_API_KEY
+      - AI_HOST=scalable-ai-service
+      - AI_PORT=8010
+      - OPENWEATHER_API_KEY=YOUR_OPENWEATHER_API_KEY
     depends_on:
       postgres:
         condition: service_healthy
       ml-service:
         condition: service_started
+      scalable-ai-service:
+        condition: service_started
     extra_hosts:
       - "api.open-meteo.com:5.9.98.184"
+
+  scalable-ai-service:
+    build: ./ai-service
+    image: scalable-ai-service:latest
+    container_name: weather_ai_service
+    ports:
+      - "8010:8010"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - DB_DIR=/app/shared_db
+      - ML_HOST=ml-service
+      - ML_PORT=8000
+      - RUN_BACKGROUND_CRAWLER=false
+    volumes:
+      - ./ai-service/shared_db:/app/shared_db
+
+  scalable-ai-service-background:
+    build: ./ai-service
+    image: scalable-ai-service:latest
+    container_name: weather_ai_service_background
+    environment:
+      - PYTHONUNBUFFERED=1
+      - DB_DIR=/app/shared_db
+      - ML_HOST=scalable-ml-service-background
+      - ML_PORT=8000
+      - RUN_BACKGROUND_CRAWLER=true
+    volumes:
+      - ./ai-service/shared_db:/app/shared_db
+    depends_on:
+      - scalable-ml-service-background
+
+
 
   frontend:
     build: ./frontend
@@ -67,4 +116,3 @@ services:
 
 volumes:
   postgres_data:
-

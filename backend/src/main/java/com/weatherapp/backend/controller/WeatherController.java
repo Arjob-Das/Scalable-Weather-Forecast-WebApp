@@ -26,11 +26,15 @@ public class WeatherController {
     }
 
     @GetMapping("/forecast")
-    public ResponseEntity<Map<String, Object>> getForecast(@RequestParam String city) {
+    public ResponseEntity<Map<String, Object>> getForecast(
+            @RequestParam String city,
+            @RequestParam(required = false) Double latitude,
+            @RequestParam(required = false) Double longitude) {
         try {
-            Map<String, Object> forecast = weatherService.getForecastAndPredictions(city);
+            Map<String, Object> forecast = weatherService.getForecastAndPredictions(city, latitude, longitude);
             return ResponseEntity.ok(forecast);
         } catch (Exception e) {
+            e.printStackTrace();
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(Map.of("error", e.getMessage()));
         }
@@ -39,13 +43,15 @@ public class WeatherController {
     @GetMapping("/chart")
     public ResponseEntity<byte[]> getChart(
             @RequestParam Double latitude,
-            @RequestParam Double longitude) {
+            @RequestParam Double longitude,
+            @RequestParam(required = false, defaultValue = "temperature") String type) {
         try {
-            byte[] chartImage = weatherService.getForecastChart(latitude, longitude);
+            byte[] chartImage = weatherService.getForecastChart(latitude, longitude, type);
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.IMAGE_PNG);
             return new ResponseEntity<>(chartImage, headers, HttpStatus.OK);
         } catch (Exception e) {
+            e.printStackTrace();
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(null);
         }
     }
@@ -67,6 +73,31 @@ public class WeatherController {
             return ResponseEntity.ok(history);
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(null);
+        }
+    }
+
+    @GetMapping("/insights")
+    public ResponseEntity<String> getInsights(
+            @RequestParam String city,
+            @RequestParam Double latitude,
+            @RequestParam Double longitude,
+            @RequestParam String type) {
+        try {
+            Map<String, Object> forecast = weatherService.getForecastAndPredictions(city, latitude, longitude);
+            String insights = weatherService.getWeatherInsights(city, latitude, longitude, type, forecast);
+            final MediaType application_JSON2 = org.springframework.http.MediaType.APPLICATION_JSON;
+            if (application_JSON2 != null) {
+                return ResponseEntity.ok()
+                        .contentType(application_JSON2)
+                        .body(insights);
+            } else {
+                // TODO handle null value
+                return null;
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body("{\"error\": \"" + e.getMessage() + "\"}");
         }
     }
 }

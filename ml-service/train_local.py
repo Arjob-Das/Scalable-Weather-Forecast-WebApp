@@ -10,6 +10,12 @@ import sys
 import os
 import zipfile
 
+# Prevent UTF-8 printing crash on Windows
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
 # Try importing third-party libraries. If any fail, run ensure_dependencies() first, then import them.
 try:
     import torch
@@ -128,15 +134,16 @@ os.makedirs(CACHE_DIR, exist_ok=True)
 # service can instantiate an identical architecture.
 # ============================================================
 
+
 def get_dynamic_model_config(quiet=True):
     hidden_dim = 128
     num_layers = 3
-    
+
     if torch.cuda.is_available():
         try:
             free_mem, total_mem = torch.cuda.mem_get_info(0)
             free_vram_gb = free_mem / (1024 ** 3)
-            
+
             if free_vram_gb > 6.0:
                 hidden_dim = 512
                 num_layers = 7
@@ -146,25 +153,27 @@ def get_dynamic_model_config(quiet=True):
             else:
                 hidden_dim = 128
                 num_layers = 3
-                
+
             if not quiet:
-                print(f"CUDA Free VRAM: {free_vram_gb:.2f} GB. Selected: hidden_dim={hidden_dim}, num_layers={num_layers}")
+                print(
+                    f"CUDA Free VRAM: {free_vram_gb:.2f} GB. Selected: hidden_dim={hidden_dim}, num_layers={num_layers}")
         except Exception:
             hidden_dim = 256
             num_layers = 3
     else:
         if not quiet:
             print("CUDA not available. Selected: hidden_dim=128, num_layers=3")
-            
+
     return {
-        "input_dim": 8,
+        "input_dim": 17,
         "hidden_dim": hidden_dim,
         "num_layers": num_layers,
         "output_len": 7,
-        "output_dim": 3,
+        "output_dim": 12,
         "dropout": 0.3,
         "seq_len": 30,
     }
+
 
 MODEL_CONFIG = get_dynamic_model_config(quiet=True)
 
@@ -334,43 +343,57 @@ def scrape_daily_data(city):
             "https://archive-api.open-meteo.com/v1/archive"
         )
 
-        one_week_before_current_date = (
-            datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+        one_day_before_current_date = (
+            datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
         params = {
 
             "latitude": city["lat"],
             "longitude": city["lon"],
 
             "start_date": "2022-01-01",
-            "end_date": one_week_before_current_date,
+            "end_date": one_day_before_current_date,
 
             "daily": (
                 "temperature_2m_mean,"
+                "temperature_2m_max,"
+                "temperature_2m_min,"
                 "precipitation_sum,"
-                "relative_humidity_2m_mean"
+                "relative_humidity_2m_mean,"
+                "wind_speed_10m_max,"
+                "shortwave_radiation_sum,"
+                "dew_point_2m_mean,"
+                "snowfall_sum,"
+                "wind_gusts_10m_max,"
+                "soil_temperature_0_to_7cm_mean,"
+                "soil_moisture_0_to_7cm_mean"
             ),
 
             "timezone": "auto"
         }
 
-        with request_lock:
+        max_retries = 5
+        for attempt in range(max_retries):
+            with request_lock:
+                now = time.time()
+                elapsed = now - last_request_time[0]
+                MIN_DELAY = 3.0
+                if elapsed < MIN_DELAY:
+                    time.sleep(MIN_DELAY - elapsed)
+                response = session.get(
+                    url,
+                    params=params,
+                    timeout=60
+                )
+                last_request_time[0] = time.time()
 
-            now = time.time()
-
-            elapsed = now - last_request_time[0]
-
-            MIN_DELAY = 1.2
-
-            if elapsed < MIN_DELAY:
-                time.sleep(MIN_DELAY - elapsed)
-
-            response = session.get(
-                url,
-                params=params,
-                timeout=60
-            )
-
-            last_request_time[0] = time.time()
+            if response.status_code == 429:
+                sleep_time = 3600
+                print(
+                    f"[RATE_LIMIT] 429 for {safe_str(city['name'])}. Waiting for 1 hour (3600s) before retrying...")
+                time.sleep(sleep_time)
+                continue
+            else:
+                break
 
         response.raise_for_status()
 
@@ -385,8 +408,17 @@ def scrape_daily_data(city):
         df = pd.DataFrame({
             "date": daily_data["time"],
             "temp_mean": daily_data["temperature_2m_mean"],
+            "temp_max": daily_data["temperature_2m_max"],
+            "temp_min": daily_data["temperature_2m_min"],
             "humidity_mean": daily_data["relative_humidity_2m_mean"],
-            "precipitation": daily_data["precipitation_sum"]
+            "precipitation": daily_data["precipitation_sum"],
+            "wind_speed": daily_data["wind_speed_10m_max"],
+            "shortwave_radiation": daily_data["shortwave_radiation_sum"],
+            "dew_point": daily_data["dew_point_2m_mean"],
+            "snowfall": daily_data["snowfall_sum"],
+            "wind_gusts": daily_data["wind_gusts_10m_max"],
+            "soil_temp": daily_data["soil_temperature_0_to_7cm_mean"],
+            "soil_moisture": daily_data["soil_moisture_0_to_7cm_mean"]
         })
 
         df = (
@@ -446,6 +478,18 @@ class WeatherDataset(Dataset):
                     / scaler_params["temp_std"]
                 )
 
+                temp_max_scaled = (
+                    (df["temp_max"] -
+                     scaler_params["temp_max"])
+                    / scaler_params["temp_max_std"]
+                )
+
+                temp_min_scaled = (
+                    (df["temp_min"] -
+                     scaler_params["temp_min"])
+                    / scaler_params["temp_min_std"]
+                )
+
                 hum_scaled = (
                     (df["humidity_mean"] -
                      scaler_params["humidity_mean"])
@@ -456,6 +500,48 @@ class WeatherDataset(Dataset):
                     (df["precipitation"] -
                      scaler_params["precipitation_mean"])
                     / scaler_params["precipitation_std"]
+                )
+
+                wind_scaled = (
+                    (df["wind_speed"] -
+                     scaler_params["wind_speed"])
+                    / scaler_params["wind_speed_std"]
+                )
+
+                rad_scaled = (
+                    (df["shortwave_radiation"] -
+                     scaler_params["shortwave_radiation"])
+                    / scaler_params["shortwave_radiation_std"]
+                )
+
+                dew_point_scaled = (
+                    (df["dew_point"] -
+                     scaler_params["dew_point"])
+                    / scaler_params["dew_point_std"]
+                )
+
+                snowfall_scaled = (
+                    (df["snowfall"] -
+                     scaler_params["snowfall"])
+                    / scaler_params["snowfall_std"]
+                )
+
+                wind_gusts_scaled = (
+                    (df["wind_gusts"] -
+                     scaler_params["wind_gusts"])
+                    / scaler_params["wind_gusts_std"]
+                )
+
+                soil_temp_scaled = (
+                    (df["soil_temp"] -
+                     scaler_params["soil_temp"])
+                    / scaler_params["soil_temp_std"]
+                )
+
+                soil_moisture_scaled = (
+                    (df["soil_moisture"] -
+                     scaler_params["soil_moisture"])
+                    / scaler_params["soil_moisture_std"]
                 )
 
                 # Extract separate date features and focus on month
@@ -474,8 +560,17 @@ class WeatherDataset(Dataset):
                 scaled_data = np.stack(
                     [
                         temp_scaled,
+                        temp_max_scaled,
+                        temp_min_scaled,
                         hum_scaled,
                         prec_scaled,
+                        wind_scaled,
+                        rad_scaled,
+                        dew_point_scaled,
+                        snowfall_scaled,
+                        wind_gusts_scaled,
+                        soil_temp_scaled,
+                        soil_moisture_scaled,
                         year_scaled,
                         month_scaled,
                         day_scaled,
@@ -496,11 +591,11 @@ class WeatherDataset(Dataset):
                         i: i + seq_len
                     ]
 
-                    # Predict only the 3 weather outcomes (temp, humidity, precipitation)
+                    # Predict all 12 weather outcomes
                     y = scaled_data[
                         i + seq_len:
                         i + seq_len + pred_len,
-                        :3
+                        :12
                     ]
 
                     self.samples.append((
@@ -610,14 +705,32 @@ def main():
     print(f"{'='*60}\n")
 
     # --------------------------------------------------------
-    # Load Cities
+    # Load Cities & Historical Data from Cache
     # --------------------------------------------------------
 
-    CITIES = load_top_cities(limit=100)
+    print("\nLoading cached weather datasets and history files...\n")
 
-    # Count cached cities
-    cached_count = 0
-    for city in CITIES:
+    all_dfs = []
+    CITIES = []
+    loaded_coords = set()
+
+    # Load worldcities dataset for name lookup
+    try:
+        csv_path = download_worldcities_dataset()
+        world_df = pd.read_csv(csv_path)
+    except Exception:
+        world_df = None
+
+    def find_closest_city_name(lat, lon):
+        if world_df is not None and not world_df.empty:
+            dists = (world_df["lat"] - lat)**2 + (world_df["lng"] - lon)**2
+            closest_idx = dists.idxmin()
+            return str(world_df.loc[closest_idx, "city"])
+        return f"City_{round(lat, 2)}_{round(lon, 2)}"
+
+    # 1. Load large city CSVs first (from top 50 cities), increase for better pretrained model creation
+    top_cities_list = load_top_cities(limit=50)
+    for city in top_cities_list:
         safe_name = (
             city["name"]
             .replace(" ", "_")
@@ -627,71 +740,120 @@ def main():
         cache_file = os.path.join(CACHE_DIR, f"{safe_name}.csv")
         if os.path.exists(cache_file):
             try:
-                df_test = pd.read_csv(cache_file)
-                if not df_test.empty and "date" in df_test.columns:
-                    cached_count += 1
-            except Exception:
-                pass
+                df = pd.read_csv(cache_file)
+                if not df.empty and "date" in df.columns:
+                    # Fill missing columns
+                    if "dew_point" not in df.columns:
+                        df["dew_point"] = df["temp_mean"] - \
+                            ((100.0 - df["humidity_mean"]) / 5.0)
+                    if "snowfall" not in df.columns:
+                        df["snowfall"] = 0.0
+                    if "wind_gusts" not in df.columns:
+                        df["wind_gusts"] = df["wind_speed"] * 1.2
+                    if "soil_temp" not in df.columns:
+                        df["soil_temp"] = df["temp_mean"] - 1.0
+                    if "soil_moisture" not in df.columns:
+                        df["soil_moisture"] = 0.25
 
-    print(
-        f"Found {cached_count} cached cities out of {len(CITIES)} total cities. Processing all cities...")
-
-    # --------------------------------------------------------
-    # Download Weather Data
-    # --------------------------------------------------------
-
-    print("\nDownloading weather data...\n")
-
-    all_dfs = []
-
-    MAX_WORKERS = 100
-
-    with ThreadPoolExecutor(
-        max_workers=MAX_WORKERS
-    ) as executor:
-
-        futures = [
-            executor.submit(
-                scrape_daily_data,
-                city
-            )
-            for city in CITIES
-        ]
-
-        completed = 0
-
-        for future in as_completed(futures):
-
-            try:
-
-                df = future.result()
-
-                if not df.empty:
                     all_dfs.append(df)
-
-                completed += 1
-
-                if completed % 10 == 0:
-
+                    coord_key = (round(city["lat"], 2), round(city["lon"], 2))
+                    loaded_coords.add(coord_key)
+                    CITIES.append(city)
                     print(
-                        f"Completed "
-                        f"{completed}/{len(CITIES)}"
-                    )
-
-                # Tiny delay prevents API hammering
-                time.sleep(0.1)
-
+                        f"[CACHE] Loaded city {city['name']} from {safe_name}.csv")
             except Exception as e:
+                print(f"Error loading cached city {city['name']}: {e}")
 
-                print(f"Thread error: {e}")
+    # 2. Load .hist files to supplement training with evaluation locations
+    import glob
+    hist_files = glob.glob(os.path.join(CACHE_DIR, "*.hist"))
+    for hist_file in hist_files:
+        basename = os.path.basename(hist_file)
+        try:
+            parts = basename.replace("data_", "").replace(
+                ".csv.hist", "").split("_")
+            lat_val = float(parts[0])
+            lon_val = float(parts[1])
+            coord_key = (round(lat_val, 2), round(lon_val, 2))
+            if coord_key in loaded_coords:
+                # Already loaded from city CSV
+                continue
+
+            df = pd.read_csv(hist_file)
+            if not df.empty and "date" in df.columns:
+                # Fill missing columns
+                if "dew_point" not in df.columns:
+                    df["dew_point"] = df["temp_mean"] - \
+                        ((100.0 - df["humidity_mean"]) / 5.0)
+                if "snowfall" not in df.columns:
+                    df["snowfall"] = 0.0
+                if "wind_gusts" not in df.columns:
+                    df["wind_gusts"] = df["wind_speed"] * 1.2
+                if "soil_temp" not in df.columns:
+                    df["soil_temp"] = df["temp_mean"] - 1.0
+                if "soil_moisture" not in df.columns:
+                    df["soil_moisture"] = 0.25
+
+                all_dfs.append(df)
+                loaded_coords.add(coord_key)
+                city_name = find_closest_city_name(lat_val, lon_val)
+                CITIES.append(
+                    {"name": city_name, "lat": lat_val, "lon": lon_val})
+                print(
+                    f"[HIST] Loaded history location {city_name} ({lat_val}, {lon_val})")
+        except Exception as e:
+            print(f"Error loading history file {basename}: {e}")
+
+    # Download any cities not already loaded from cache.
+    # This handles both a fully empty cache AND a partially-populated one
+    # (e.g. 10 of 250 cities present) — whichever cities are missing from
+    # loaded_coords will be fetched from Open-Meteo now.
+    missing_cities = [
+        city for city in top_cities_list
+        if (round(city["lat"], 2), round(city["lon"], 2)) not in loaded_coords
+    ]
+
+    if missing_cities:
+        cached_count = len(all_dfs)
+        print(
+            f"\n{len(missing_cities)} cities missing from cache "
+            f"({cached_count} already loaded). Downloading from Open-Meteo...\n"
+        )
+
+        MAX_WORKERS = 5
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = {executor.submit(
+                scrape_daily_data, city): city for city in missing_cities}
+            for future in as_completed(futures):
+                city = futures[future]
+                try:
+                    df = future.result()
+                    if df is not None and not df.empty and "date" in df.columns:
+                        if "dew_point" not in df.columns:
+                            df["dew_point"] = df["temp_mean"] - \
+                                ((100.0 - df["humidity_mean"]) / 5.0)
+                        if "snowfall" not in df.columns:
+                            df["snowfall"] = 0.0
+                        if "wind_gusts" not in df.columns:
+                            df["wind_gusts"] = df["wind_speed"] * 1.2
+                        if "soil_temp" not in df.columns:
+                            df["soil_temp"] = df["temp_mean"] - 1.0
+                        if "soil_moisture" not in df.columns:
+                            df["soil_moisture"] = 0.25
+                        all_dfs.append(df)
+                        loaded_coords.add(
+                            (round(city["lat"], 2), round(city["lon"], 2)))
+                        CITIES.append(city)
+                except Exception as e:
+                    print(f"[WARN] Failed to download {city['name']}: {e}")
 
     if len(all_dfs) == 0:
-        print("No weather data collected.")
+        print(
+            "[FAIL] Could not load or download any weather data. Check internet connectivity.")
         return
 
     print(
-        f"\nCollected data from "
-        f"{len(all_dfs)} cities.\n"
+        f"\nCollected data from {len(all_dfs)} locations.\n"
     )
 
     # --------------------------------------------------------
@@ -715,6 +877,18 @@ def main():
         "temp_std":
             float(full_df["temp_mean"].std()),
 
+        "temp_max":
+            float(full_df["temp_max"].mean()),
+
+        "temp_max_std":
+            float(full_df["temp_max"].std()),
+
+        "temp_min":
+            float(full_df["temp_min"].mean()),
+
+        "temp_min_std":
+            float(full_df["temp_min"].std()),
+
         "humidity_mean":
             float(full_df["humidity_mean"].mean()),
 
@@ -725,7 +899,49 @@ def main():
             float(full_df["precipitation"].mean()),
 
         "precipitation_std":
-            float(full_df["precipitation"].std())
+            float(full_df["precipitation"].std()),
+
+        "wind_speed":
+            float(full_df["wind_speed"].mean()),
+
+        "wind_speed_std":
+            float(full_df["wind_speed"].std()),
+
+        "shortwave_radiation":
+            float(full_df["shortwave_radiation"].mean()),
+
+        "shortwave_radiation_std":
+            float(full_df["shortwave_radiation"].std()),
+
+        "dew_point":
+            float(full_df["dew_point"].mean()),
+
+        "dew_point_std":
+            float(full_df["dew_point"].std() or 1.0),
+
+        "snowfall":
+            float(full_df["snowfall"].mean()),
+
+        "snowfall_std":
+            float(full_df["snowfall"].std() or 1.0),
+
+        "wind_gusts":
+            float(full_df["wind_gusts"].mean()),
+
+        "wind_gusts_std":
+            float(full_df["wind_gusts"].std() or 1.0),
+
+        "soil_temp":
+            float(full_df["soil_temp"].mean()),
+
+        "soil_temp_std":
+            float(full_df["soil_temp"].std() or 1.0),
+
+        "soil_moisture":
+            float(full_df["soil_moisture"].mean()),
+
+        "soil_moisture_std":
+            float(full_df["soil_moisture"].std() or 1.0)
     }
 
     scaler_path = os.path.join(
@@ -803,7 +1019,7 @@ def main():
     # On Linux (container / K8s), workers are useful.
     # --------------------------------------------------------
 
-    num_workers = 0 if platform.system() == "Windows" else 4
+    num_workers = 0 if platform.system() == "Windows" else max(1, os.cpu_count() // 4)
 
     # --------------------------------------------------------
     # Auto batch size — target ~60% of available VRAM.
@@ -945,8 +1161,8 @@ def main():
 
     early_stop_patience = 5
 
-    min_improvement = 0.01
-    max_allowed_increase = 0.05
+    min_improvement = 0.0025
+    max_allowed_increase = 0.025
 
     epochs_without_improvement = 0
 

@@ -15,7 +15,14 @@ import os
 import sys
 
 PLACEHOLDER = "YOUR_OPENWEATHER_API_KEY"
-SCRIPT_NAMES = {"manage_api_keys.py"}
+SCRIPT_NAMES = {
+    "manage_api_keys.py",
+    "deploy.ps1",
+    "deploy.sh",
+    "pom.xml",
+    "wait-time-configuration.md",
+    "README.md",
+}
 
 # Files to check first before doing a full recursive walk
 PRIMARY_FILES = [
@@ -36,6 +43,37 @@ INCLUDE_EXTENSIONS = {
     ".properties", ".yaml", ".yml", ".java", ".py",
     ".sh", ".ps1", ".xml", ".json", ".env", ".txt", ".md",
 }
+
+
+def get_gitignore_exclude_dirs(base_dir: str) -> set:
+    """Parse .gitignore to find directories that should be excluded from scanning."""
+    exclude = set(EXCLUDE_DIRS)
+    gitignore_path = os.path.join(base_dir, ".gitignore")
+    if os.path.isfile(gitignore_path):
+        try:
+            with open(gitignore_path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    clean = line.replace("**/", "").replace("/*", "").strip("/")
+                    if not clean or clean in ("*", "**", "."):
+                        continue
+                    
+                    is_dir = line.endswith("/")
+                    if not is_dir:
+                        # Check if it physically exists as a directory
+                        test_path = os.path.join(base_dir, clean)
+                        if os.path.isdir(test_path):
+                            is_dir = True
+                    
+                    if is_dir:
+                        name = os.path.basename(clean)
+                        if name and name not in ("*", "**", "."):
+                            exclude.add(name)
+        except Exception as exc:
+            print(f"  [WARNING] Could not parse .gitignore for exclude dirs: {exc}")
+    return exclude
 
 
 def _replace_in_file(filepath: str, src: str, dst: str) -> bool:
@@ -83,7 +121,9 @@ def _run(mode: str, api_key: str) -> int:
 
     # 1. Fast-path: primary files
     print("--- Primary files ---")
-    base = os.getcwd()
+    # Always resolve paths relative to this script's location (project root),
+    # not the caller's cwd — deploy.sh may have cd'd into ml-service/ by the time it calls scrub.
+    base = os.path.dirname(os.path.abspath(__file__))
     for rel in PRIMARY_FILES:
         fpath = os.path.join(base, rel.replace("/", os.sep))
         if os.path.isfile(fpath):
@@ -94,8 +134,9 @@ def _run(mode: str, api_key: str) -> int:
 
     # 2. Full workspace walk for anything else
     print("\n--- Full workspace scan ---")
+    exclude_dirs = get_gitignore_exclude_dirs(base)
     for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
+        dirs[:] = [d for d in dirs if d not in exclude_dirs]
         for name in files:
             if name in SCRIPT_NAMES:
                 continue

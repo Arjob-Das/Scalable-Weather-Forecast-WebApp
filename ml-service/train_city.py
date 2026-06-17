@@ -73,11 +73,11 @@ def get_dynamic_model_config():
             num_layers = 3
             
     return {
-        "input_dim": 8,
+        "input_dim": 17,
         "hidden_dim": hidden_dim,
         "num_layers": num_layers,
         "output_len": 7,
-        "output_dim": 3,
+        "output_dim": 12,
         "dropout": 0.3,
         "seq_len": 30,
     }
@@ -136,7 +136,7 @@ def fetch_city_data(lat: float, lon: float, days: int = NEW_CITY_DATA_DAYS):
         "longitude": lon,
         "start_date": start_date,
         "end_date": end_date,
-        "daily": "temperature_2m_mean,relative_humidity_2m_mean,precipitation_sum",
+        "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,precipitation_sum,wind_speed_10m_max,shortwave_radiation_sum,dew_point_2m_mean,snowfall_sum,wind_gusts_10m_max,soil_temperature_0_to_7cm_mean,soil_moisture_0_to_7cm_mean",
         "timezone": "auto",
     }
 
@@ -149,7 +149,7 @@ def fetch_city_data(lat: float, lon: float, days: int = NEW_CITY_DATA_DAYS):
         url = "https://api.open-meteo.com/v1/forecast"
         params = {
             "latitude": lat, "longitude": lon,
-            "daily": "temperature_2m_mean,relative_humidity_2m_mean,precipitation_sum",
+            "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,precipitation_sum,wind_speed_10m_max,shortwave_radiation_sum,dew_point_2m_mean,snowfall_sum,wind_gusts_10m_max,soil_temperature_0_to_7cm_mean,soil_moisture_0_to_7cm_mean",
             "past_days": min(days, 92),  # forecast API caps at 92 past days
             "timezone": "auto",
         }
@@ -161,8 +161,17 @@ def fetch_city_data(lat: float, lon: float, days: int = NEW_CITY_DATA_DAYS):
     df = pd.DataFrame({
         "date": pd.to_datetime(daily.get("time")),
         "temp_mean": daily.get("temperature_2m_mean"),
+        "temp_max": daily.get("temperature_2m_max"),
+        "temp_min": daily.get("temperature_2m_min"),
         "humidity_mean": daily.get("relative_humidity_2m_mean"),
         "precipitation": daily.get("precipitation_sum"),
+        "wind_speed": daily.get("wind_speed_10m_max"),
+        "shortwave_radiation": daily.get("shortwave_radiation_sum"),
+        "dew_point": daily.get("dew_point_2m_mean"),
+        "snowfall": daily.get("snowfall_sum"),
+        "wind_gusts": daily.get("wind_gusts_10m_max"),
+        "soil_temp": daily.get("soil_temperature_0_to_7cm_mean"),
+        "soil_moisture": daily.get("soil_moisture_0_to_7cm_mean"),
     }).ffill().bfill().dropna()
 
     print(f"[train_city] Downloaded {len(df)} rows.")
@@ -204,7 +213,10 @@ def retrain_for_new_city(lat: float, lon: float) -> None:
         sys.exit(1)
 
     # Save downloaded 365-day weather data to a persistent city file under models directory
-    models_dir = os.path.join(os.path.dirname(PRETRAINED_DIR), "models")
+    if os.path.exists(os.path.join(_BASE, "..", "models", "ml-service")):
+        models_dir = os.path.abspath(os.path.join(_BASE, "..", "models", "ml-service"))
+    else:
+        models_dir = os.path.join(_BASE, "models")
     os.makedirs(models_dir, exist_ok=True)
     city_file_path = os.path.join(
         models_dir, f"data_{round(lat, 2)}_{round(lon, 2)}_365.csv")
@@ -215,10 +227,28 @@ def retrain_for_new_city(lat: float, lon: float) -> None:
     # ---- 3. Scale --------------------------------------------------
     temp_s = (df["temp_mean"].values - scaler["temp_mean"]) / \
         scaler["temp_std"]
+    temp_max_s = (df["temp_max"].values - scaler["temp_max"]) / \
+        scaler["temp_max_std"]
+    temp_min_s = (df["temp_min"].values - scaler["temp_min"]) / \
+        scaler["temp_min_std"]
     hum_s = (df["humidity_mean"].values -
              scaler["humidity_mean"]) / scaler["humidity_std"]
     prec_s = (df["precipitation"].values -
               scaler["precipitation_mean"]) / scaler["precipitation_std"]
+    wind_s = (df["wind_speed"].values -
+              scaler["wind_speed"]) / scaler["wind_speed_std"]
+    rad_s = (df["shortwave_radiation"].values -
+             scaler["shortwave_radiation"]) / scaler["shortwave_radiation_std"]
+    dew_point_s = (df["dew_point"].values -
+                   scaler["dew_point"]) / scaler["dew_point_std"]
+    snowfall_s = (df["snowfall"].values -
+                  scaler["snowfall"]) / scaler["snowfall_std"]
+    wind_gusts_s = (df["wind_gusts"].values -
+                    scaler["wind_gusts"]) / scaler["wind_gusts_std"]
+    soil_temp_s = (df["soil_temp"].values -
+                   scaler["soil_temp"]) / scaler["soil_temp_std"]
+    soil_moisture_s = (df["soil_moisture"].values -
+                       scaler["soil_moisture"]) / scaler["soil_moisture_std"]
 
     # Extract separate date features and focus on month
     dates = pd.to_datetime(df["date"])
@@ -236,8 +266,17 @@ def retrain_for_new_city(lat: float, lon: float) -> None:
     arr = np.stack(
         [
             temp_s,
+            temp_max_s,
+            temp_min_s,
             hum_s,
             prec_s,
+            wind_s,
+            rad_s,
+            dew_point_s,
+            snowfall_s,
+            wind_gusts_s,
+            soil_temp_s,
+            soil_moisture_s,
             year_scaled,
             month_scaled,
             day_scaled,
@@ -253,8 +292,8 @@ def retrain_for_new_city(lat: float, lon: float) -> None:
     xs, ys = [], []
     for i in range(len(arr) - seq_len - pred_len + 1):
         xs.append(arr[i: i + seq_len])
-        # Predict only the 3 weather outcomes (temp, humidity, precipitation)
-        ys.append(arr[i + seq_len: i + seq_len + pred_len, :3])
+        # Predict all 12 weather outcomes
+        ys.append(arr[i + seq_len: i + seq_len + pred_len, :12])
 
     print(
         f"[train_city] Built {len(xs)} training sequences from {len(df)} rows.")

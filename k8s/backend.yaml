@@ -30,7 +30,7 @@ spec:
               cpu: "200m"
               memory: "256Mi"
             limits:
-              cpu: "1000m"
+              cpu: "__BACKEND_CPU_LIMIT__"
               memory: "512Mi"
           env:
             - name: DB_HOST
@@ -47,8 +47,20 @@ spec:
               value: scalable-ml-service
             - name: ML_PORT
               value: "8000"
+            - name: AI_HOST
+              value: scalable-ai-service-temperature
+            - name: AI_TEMP_HOST
+              value: scalable-ai-service-temperature
+            - name: AI_HUMID_HOST
+              value: scalable-ai-service-humidity
+            - name: AI_PRECIP_HOST
+              value: scalable-ai-service-precipitation
+            - name: AI_WIND_HOST
+              value: scalable-ai-service-wind-radiation
+            - name: AI_PORT
+              value: "8010"
             - name: OPENWEATHER_API_KEY
-              value: "YOUR_OPENWEATHER_API_KEYYOUR_OPENWEATHER_API_KEY"
+              value: "YOUR_OPENWEATHER_API_KEY"
 ---
 apiVersion: v1
 kind: Service
@@ -89,5 +101,4 @@ spec:
       target:
         type: Utilization
         averageUtilization: 80
-
 

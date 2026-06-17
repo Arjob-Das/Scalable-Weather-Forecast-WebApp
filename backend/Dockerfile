@@ -1,9 +1,10 @@
 # Stage 1: Build the application
 FROM maven:3.9.6-eclipse-temurin-21 AS build
+ARG MVN_THREADS=1
 WORKDIR /app
 COPY pom.xml .
 COPY src ./src
-RUN mvn clean package -DskipTests
+RUN mvn clean package -DskipTests -T ${MVN_THREADS}
 
 # Stage 2: Run the application
 FROM eclipse-temurin:21-jre-alpine

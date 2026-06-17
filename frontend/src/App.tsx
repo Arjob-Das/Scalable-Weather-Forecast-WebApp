@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { WeatherDashboard } from './components/WeatherDashboard';
 import { QueryHistory } from './components/QueryHistory';
 import type { WeatherQuery } from './components/QueryHistory';
+import { FieldDetail } from './components/FieldDetail';
 
 const BACKEND_URL = import.meta.env.VITE_API_URL || (() => {
   const port = window.location.port;
@@ -18,9 +19,10 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [chartToken, setChartToken] = useState<number>(Date.now());
+  const [chartToken, setChartToken] = useState<number>(() => Date.now());
   const [suggestions, setSuggestions] = useState<any[]>([]);
   const [showDropdown, setShowDropdown] = useState(false);
+  const [activeView, setActiveView] = useState<'temperature' | 'humidity' | 'precipitation' | 'wind_radiation' | null>(null);
 
   const fetchHistory = async () => {
     setHistoryLoading(true);
@@ -57,12 +59,19 @@ function App() {
     return () => clearTimeout(delayDebounce);
   }, [city, showDropdown]);
 
-  const handleSearch = async (searchCity: string) => {
+  const handleSearch = async (searchCity: string, latitude?: number, longitude?: number, keepView = false) => {
     if (!searchCity.trim()) return;
     setLoading(true);
     setError(null);
+    if (!keepView) {
+      setActiveView(null);
+    }
     try {
-      const response = await fetch(`${BACKEND_URL}/api/weather/forecast?city=${encodeURIComponent(searchCity)}`);
+      let url = `${BACKEND_URL}/api/weather/forecast?city=${encodeURIComponent(searchCity)}`;
+      if (latitude !== undefined && longitude !== undefined) {
+        url += `&latitude=${latitude}&longitude=${longitude}`;
+      }
+      const response = await fetch(url);
       if (!response.ok) {
         const errData = await response.json();
         throw new Error(errData.error || 'Failed to fetch weather data');
@@ -70,6 +79,18 @@ function App() {
       const data = await response.json();
       setWeatherData(data);
       setChartToken(Date.now());
+      
+      // Update city input box and URL/localStorage state
+      setCity(data.location);
+      localStorage.setItem('last_city', data.location);
+      localStorage.setItem('last_lat', String(data.latitude));
+      localStorage.setItem('last_lon', String(data.longitude));
+      
+      const newUrl = `?city=${encodeURIComponent(data.location)}&latitude=${data.latitude}&longitude=${data.longitude}${
+        keepView && activeView ? `&view=${activeView}` : ''
+      }`;
+      window.history.pushState({}, '', newUrl);
+
       fetchHistory(); // Refresh history
     } catch (err: any) {
       setError(err.message || 'An error occurred while fetching data.');
@@ -89,9 +110,69 @@ function App() {
   // Initial load
   useEffect(() => {
     fetchHistory();
-    // Load a default city to make the dashboard look stunning right away
-    handleSearch('London');
+    
+    const params = new URLSearchParams(window.location.search);
+    const urlCity = params.get('city');
+    const urlLat = params.get('latitude');
+    const urlLon = params.get('longitude');
+    const urlView = params.get('view');
+
+    if (urlView === 'temperature' || urlView === 'humidity' || urlView === 'precipitation' || urlView === 'wind_radiation') {
+      setActiveView(urlView);
+    }
+
+    if (urlCity) {
+      setCity(urlCity);
+      if (urlLat && urlLon) {
+        handleSearch(urlCity, Number(urlLat), Number(urlLon), true);
+      } else {
+        handleSearch(urlCity, undefined, undefined, true);
+      }
+    } else {
+      const savedCity = localStorage.getItem('last_city');
+      const savedLat = localStorage.getItem('last_lat');
+      const savedLon = localStorage.getItem('last_lon');
+      if (savedCity) {
+        setCity(savedCity);
+        if (savedLat && savedLon) {
+          handleSearch(savedCity, Number(savedLat), Number(savedLon), true);
+        } else {
+          handleSearch(savedCity, undefined, undefined, true);
+        }
+      } else {
+        handleSearch('London', undefined, undefined, true);
+      }
+    }
   }, []);
+
+  // Listen to popstate for back/forward navigation
+  useEffect(() => {
+    const handlePopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      const urlCity = params.get('city');
+      const urlLat = params.get('latitude');
+      const urlLon = params.get('longitude');
+      const urlView = params.get('view');
+      
+      if (urlView === 'temperature' || urlView === 'humidity' || urlView === 'precipitation' || urlView === 'wind_radiation') {
+        setActiveView(urlView);
+      } else {
+        setActiveView(null);
+      }
+      
+      if (urlCity) {
+        setCity(urlCity);
+        if (urlLat && urlLon) {
+          handleSearch(urlCity, Number(urlLat), Number(urlLon), true);
+        } else {
+          handleSearch(urlCity, undefined, undefined, true);
+        }
+      }
+    };
+    
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [city]);
 
   return (
     <div className="app-container">
@@ -167,7 +248,7 @@ function App() {
                           setCity(name);
                           setShowDropdown(false);
                           setSuggestions([]);
-                          handleSearch(name);
+                          handleSearch(name, sug.latitude, sug.longitude);
                         }}
                         style={{
                           padding: '0.75rem 1.25rem',
@@ -227,7 +308,33 @@ function App() {
               </button>
             </div>
           ) : weatherData ? (
-            <WeatherDashboard data={weatherData} backendUrl={BACKEND_URL} chartToken={chartToken} />
+            activeView ? (
+              <FieldDetail
+                city={weatherData.location}
+                latitude={weatherData.latitude}
+                longitude={weatherData.longitude}
+                type={activeView}
+                forecastData={weatherData}
+                onBack={() => {
+                  setActiveView(null);
+                  const newUrl = `?city=${encodeURIComponent(weatherData.location)}&latitude=${weatherData.latitude}&longitude=${weatherData.longitude}`;
+                  window.history.pushState({}, '', newUrl);
+                }}
+                backendUrl={BACKEND_URL}
+                chartToken={chartToken}
+              />
+            ) : (
+              <WeatherDashboard 
+                data={weatherData} 
+                backendUrl={BACKEND_URL} 
+                chartToken={chartToken} 
+                onFieldClick={(type) => {
+                  setActiveView(type);
+                  const newUrl = `?city=${encodeURIComponent(weatherData.location)}&latitude=${weatherData.latitude}&longitude=${weatherData.longitude}&view=${type}`;
+                  window.history.pushState({}, '', newUrl);
+                }}
+              />
+            )
           ) : (
             <div className="glass-panel empty-state">
               <h3 className="empty-title">No City Selected</h3>

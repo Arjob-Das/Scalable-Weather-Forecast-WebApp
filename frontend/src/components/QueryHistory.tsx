@@ -12,7 +12,7 @@ export interface WeatherQuery {
 
 interface QueryHistoryProps {
   history: WeatherQuery[];
-  onSelectCity: (cityName: string) => void;
+  onSelectCity: (cityName: string, latitude?: number, longitude?: number) => void;
   loading: boolean;
 }
 
@@ -22,7 +22,7 @@ export const QueryHistory: React.FC<QueryHistoryProps> = ({ history, onSelectCit
       const date = new Date(isoString);
       return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' +
              date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-    } catch (e) {
+    } catch {
       return isoString;
     }
   };
@@ -43,28 +43,41 @@ export const QueryHistory: React.FC<QueryHistoryProps> = ({ history, onSelectCit
         </p>
       ) : (
         <div className="history-list">
-          {history.map((query) => (
-            <div
-              key={query.id}
-              className="history-item"
-              onClick={() => onSelectCity(query.cityName.split(',')[0])}
-            >
-              <div className="history-header">
-                <span className="history-city" title={query.cityName}>{query.cityName}</span>
-                <span className="history-time">{formatTime(query.queriedAt)}</span>
-              </div>
-              <div className="history-details-row">
-                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                  Lat: {query.latitude.toFixed(2)} Lon: {query.longitude.toFixed(2)}
-                </span>
-                {query.tempPredictedMean !== null && (
-                  <span className="history-temp">
-                    {query.tempPredictedMean.toFixed(1)}°C (ML)
-                  </span>
-                )}
-              </div>
-            </div>
-          ))}
+          {history.map((query) => {
+            const href = `?city=${encodeURIComponent(query.cityName)}&latitude=${query.latitude}&longitude=${query.longitude}`;
+            return (
+              <a
+                key={query.id}
+                href={href}
+                className="history-item-link"
+                style={{ textDecoration: 'none', color: 'inherit', display: 'block' }}
+                onClick={(e) => {
+                  // Standard left click is handled in-place to avoid full page reload
+                  if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+                    e.preventDefault();
+                    onSelectCity(query.cityName, query.latitude, query.longitude);
+                  }
+                }}
+              >
+                <div className="history-item">
+                  <div className="history-header">
+                    <span className="history-city" title={query.cityName}>{query.cityName}</span>
+                    <span className="history-time">{formatTime(query.queriedAt)}</span>
+                  </div>
+                  <div className="history-details-row">
+                    <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                      Lat: {query.latitude.toFixed(2)} Lon: {query.longitude.toFixed(2)}
+                    </span>
+                    {query.tempPredictedMean !== null && (
+                      <span className="history-temp">
+                        {query.tempPredictedMean.toFixed(1)}°C (ML)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </a>
+            );
+          })}
         </div>
       )}
     </div>

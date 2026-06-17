@@ -1,7 +1,33 @@
-.venv/
+# Ignore Python cache files
 __pycache__/
-models/
-charts/
-.git/
+*.pyc
+*.pyo
+*.pyd
+
+# Ignore version control
+.git
 .gitignore
-.dockerignore
+
+# Ignore IDE files
+.vscode/
+.idea/
+
+# Ignore tests
+tests/
+test_*.py
+
+# Ignore documentation
+*.md
+LICENSE
+
+# Ignore build logs
+*.log
+
+# Ignore temporary files
+*.tmp
+*.bak
+
+# Ignore the models directory (mounted via hostPath at runtime)
+models/
+
+# pip_cache is deliberately included (copied during deploy)

@@ -35,6 +35,8 @@ import subprocess
 import sys
 import threading
 import time
+import gzip
+import io
 import requests
 import pandas as pd
 import numpy as np
@@ -48,6 +50,12 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import TensorDataset, DataLoader
+
+# Configure PyTorch CPU thread count dynamically based on TORCH_THREADS env var.
+# Default to 2 for optimal CPU performance, or use env value.
+_torch_threads = int(os.environ.get("TORCH_THREADS", "2"))
+torch.set_num_threads(_torch_threads)
+print(f"[config] PyTorch threads={_torch_threads}")
 
 # ------------------------------------------------------------------ #
 # Matplotlib theme
@@ -69,7 +77,10 @@ plt.rcParams.update({
 # ------------------------------------------------------------------ #
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
-MODEL_DIR = os.path.join(_BASE, "models")
+if os.path.exists(os.path.join(_BASE, "..", "models", "ml-service")):
+    MODEL_DIR = os.path.abspath(os.path.join(_BASE, "..", "models", "ml-service"))
+else:
+    MODEL_DIR = os.path.join(_BASE, "models")
 PRETRAINED_DIR = os.path.join(_BASE, "pretrained")
 FINETUNED_DIR = os.path.join(MODEL_DIR, "finetuned")
 
@@ -117,11 +128,11 @@ def get_dynamic_model_config():
             num_layers = 3
             
     return {
-        "input_dim": 8,
+        "input_dim": 17,
         "hidden_dim": hidden_dim,
         "num_layers": num_layers,
         "output_len": 7,
-        "output_dim": 3,
+        "output_dim": 12,
         "dropout": 0.3,
         "seq_len": 30,
     }
@@ -184,6 +195,9 @@ _TRAINING_COORDS: list = []
 
 # Lock for new-city retraining (only one background job at a time)
 _retrain_lock = threading.Lock()
+
+# Lock for fine-tuning and cache operations (prevents concurrent CPU/OOM spikes)
+fine_tune_lock = threading.Lock()
 
 
 # ------------------------------------------------------------------ #
@@ -288,6 +302,18 @@ def get_cached_weather_data(lat: float, lon: float, num_days: int = 40) -> pd.Da
                     df = pd.read_csv(cache_file)
                     df["date"] = pd.to_datetime(df["date"])
                     
+                    # Fill missing columns for robustness
+                    if "dew_point" not in df.columns:
+                        df["dew_point"] = df["temp_mean"] - ((100.0 - df["humidity_mean"]) / 5.0)
+                    if "snowfall" not in df.columns:
+                        df["snowfall"] = 0.0
+                    if "wind_gusts" not in df.columns:
+                        df["wind_gusts"] = df["wind_speed"] * 1.3
+                    if "soil_temp" not in df.columns:
+                        df["soil_temp"] = df["temp_mean"]
+                    if "soil_moisture" not in df.columns:
+                        df["soil_moisture"] = 0.25
+
                     # Align with current season: find a date in the cache matching the current month and day
                     today = datetime.date.today()
                     df["month"] = df["date"].dt.month
@@ -341,11 +367,29 @@ def _finetuned_meta_path(lat: float, lon: float) -> str:
     return os.path.join(FINETUNED_DIR, f"finetuned_{_coord_key(lat, lon)}.meta.json")
 
 
+def is_file_fresh(path: str, max_age_seconds: float = 86400) -> bool:
+    """Return True if the file exists and is less than max_age_seconds old."""
+    if not os.path.exists(path):
+        return False
+    mtime = os.path.getmtime(path)
+    age = time.time() - mtime
+    return age < max_age_seconds
+
+
 def _scale_df(df: pd.DataFrame) -> np.ndarray:
-    """Normalise df columns and add seasonal date features. Returns float32 [N, 8]."""
+    """Normalise df columns and add seasonal date features. Returns float32 [N, 17]."""
     temp = (df["temp_mean"].values - SCALER["temp_mean"]) / SCALER["temp_std"]
+    temp_max = (df["temp_max"].values - SCALER["temp_max"]) / SCALER["temp_max_std"]
+    temp_min = (df["temp_min"].values - SCALER["temp_min"]) / SCALER["temp_min_std"]
     hum = (df["humidity_mean"].values - SCALER["humidity_mean"]) / SCALER["humidity_std"]
     prec = (df["precipitation"].values - SCALER["precipitation_mean"]) / SCALER["precipitation_std"]
+    wind = (df["wind_speed"].values - SCALER["wind_speed"]) / SCALER["wind_speed_std"]
+    rad = (df["shortwave_radiation"].values - SCALER["shortwave_radiation"]) / SCALER["shortwave_radiation_std"]
+    dew_point = (df["dew_point"].values - SCALER["dew_point"]) / SCALER["dew_point_std"]
+    snowfall = (df["snowfall"].values - SCALER["snowfall"]) / SCALER["snowfall_std"]
+    wind_gusts = (df["wind_gusts"].values - SCALER["wind_gusts"]) / SCALER["wind_gusts_std"]
+    soil_temp = (df["soil_temp"].values - SCALER["soil_temp"]) / SCALER["soil_temp_std"]
+    soil_moisture = (df["soil_moisture"].values - SCALER["soil_moisture"]) / SCALER["soil_moisture_std"]
     
     # Extract separate date features and focus on month
     dates = pd.to_datetime(df["date"])
@@ -363,8 +407,17 @@ def _scale_df(df: pd.DataFrame) -> np.ndarray:
     return np.stack(
         [
             temp,
+            temp_max,
+            temp_min,
             hum,
             prec,
+            wind,
+            rad,
+            dew_point,
+            snowfall,
+            wind_gusts,
+            soil_temp,
+            soil_moisture,
             year_scaled,
             month_scaled,
             day_scaled,
@@ -392,12 +445,17 @@ def _is_cache_fresh(lat: float, lon: float) -> bool:
     """Return True if the per-city fine-tuned weights are within CACHE_TTL_DAYS."""
     meta_path = _finetuned_meta_path(lat, lon)
     pt_path = _finetuned_path(lat, lon)
-    if not os.path.exists(pt_path) or not os.path.exists(meta_path):
+    pt_legacy = _finetuned_path_legacy(lat, lon)
+    if not os.path.exists(meta_path):
+        return False
+    if not os.path.exists(pt_path) and not os.path.exists(pt_legacy):
         return False
     try:
         with open(meta_path) as f:
             meta = json.load(f)
-        created = datetime.datetime.fromisoformat(meta["created_at"])
+        # Prefer updated_at over created_at for freshness check
+        ts_str = meta.get("updated_at") or meta.get("created_at")
+        created = datetime.datetime.fromisoformat(ts_str)
         age = (datetime.datetime.utcnow() - created).days
         return age < CACHE_TTL_DAYS
     except Exception:
@@ -405,17 +463,45 @@ def _is_cache_fresh(lat: float, lon: float) -> bool:
 
 
 def _save_finetuned_cache(model: "WeatherLSTM", lat: float, lon: float) -> None:
-    """Persist fine-tuned weights + metadata to disk."""
-    torch.save(model.state_dict(), _finetuned_path(lat, lon))
+    """Persist fine-tuned weights (float16 precision) + metadata to disk."""
+    pt_path = _finetuned_path(lat, lon)
+    
+    # Save model weights in float16 precision to reduce file size from 55MB to ~27MB
+    state_dict = model.state_dict()
+    half_state_dict = {k: v.half() for k, v in state_dict.items()}
+    torch.save(half_state_dict, pt_path)
+    
+    now_str = datetime.datetime.utcnow().isoformat()
+    meta_path = _finetuned_meta_path(lat, lon)
+    # Read existing meta to preserve created_at
+    existing_meta = {}
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path) as f:
+                existing_meta = json.load(f)
+        except Exception:
+            pass
+    
     meta = {
         "lat": lat,
         "lon": lon,
-        "created_at": datetime.datetime.utcnow().isoformat(),
+        "created_at": existing_meta.get("created_at", now_str),
+        "updated_at": now_str,
         "ttl_days": CACHE_TTL_DAYS,
     }
-    with open(_finetuned_meta_path(lat, lon), "w") as f:
+    with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
-    print(f"Fine-tuned weights cached: {_finetuned_path(lat, lon)}")
+    
+    # Clean up legacy compressed file (.pth.gz) if it exists
+    gz_path = os.path.join(FINETUNED_DIR, f"finetuned_{_coord_key(lat, lon)}.pth.gz")
+    if os.path.exists(gz_path):
+        try:
+            os.remove(gz_path)
+            print(f"[cache] Removed legacy gzip compressed file: {gz_path}")
+        except OSError:
+            pass
+    
+    print(f"Fine-tuned weights cached (float16): {pt_path}")
 
 
 def _load_finetuned_cache(lat: float, lon: float) -> "WeatherLSTM | None":
@@ -431,12 +517,16 @@ def _load_finetuned_cache(lat: float, lon: float) -> "WeatherLSTM | None":
             output_dim=MODEL_CONFIG["output_dim"],
             dropout=MODEL_CONFIG["dropout"],
         )
-        ft.load_state_dict(
-            torch.load(_finetuned_path(lat, lon), map_location="cpu", weights_only=True)
-        )
-        ft.eval()
-        print(f"[cache HIT] Loaded fine-tuned weights for lat={lat}, lon={lon}")
-        return ft
+        pt_path = _finetuned_path(lat, lon)
+        if os.path.exists(pt_path):
+            state_dict = torch.load(pt_path, map_location="cpu", weights_only=True)
+            # Convert float16 weights back to float32 for CPU/GPU model consistency during inference
+            float_state_dict = {k: v.float() for k, v in state_dict.items()}
+            ft.load_state_dict(float_state_dict)
+            ft.eval()
+            print(f"[cache HIT] Loaded fine-tuned float16 weights for lat={lat}, lon={lon}")
+            return ft
+        return None
     except Exception as e:
         print(f"[cache] Failed to load cached fine-tuned model: {e}")
         return None
@@ -453,6 +543,7 @@ def fine_tune_on_recent_data(
     pred_len: int = 7,
     epochs: int = 10,
     lr: float = 5e-4,
+    background: bool = False,
 ) -> "WeatherLSTM":
     """
     Deep-copy the global model and fine-tune it on recent city data.
@@ -464,6 +555,7 @@ def fine_tune_on_recent_data(
         pred_len    : forecast horizon (must match training config)
         epochs      : light fine-tuning passes (10 by default)
         lr          : learning rate
+        background  : lower thread priority / thread count if background task
 
     Returns:
         A fine-tuned WeatherLSTM in eval() mode.
@@ -478,23 +570,23 @@ def fine_tune_on_recent_data(
     xs, ys = [], []
     for i in range(len(arr_scaled) - seq_len - pred_len + 1):
         xs.append(arr_scaled[i: i + seq_len])
-        ys.append(arr_scaled[i + seq_len: i + seq_len + pred_len, :3])
+        ys.append(arr_scaled[i + seq_len: i + seq_len + pred_len, :12])
 
     if not xs:
         # Fewer than seq_len+pred_len rows — use a padded single sample
         print("[fine-tune] Insufficient rows; using padded single-sample mode.")
         x_np = arr_scaled[-seq_len:] if len(arr_scaled) >= seq_len else arr_scaled
         if len(x_np) < seq_len:
-            pad = np.zeros((seq_len - len(x_np), 5), dtype=np.float32)
+            pad = np.zeros((seq_len - len(x_np), 17), dtype=np.float32)
             x_np = np.vstack([pad, x_np])
-        y_np = arr_scaled[-pred_len:, :3] if len(arr_scaled) >= pred_len else arr_scaled[:, :3]
+        y_np = arr_scaled[-pred_len:, :12] if len(arr_scaled) >= pred_len else arr_scaled[:, :12]
         if len(y_np) < pred_len:
-            pad = np.zeros((pred_len - len(y_np), 3), dtype=np.float32)
+            pad = np.zeros((pred_len - len(y_np), 12), dtype=np.float32)
             y_np = np.vstack([y_np, pad])
         xs, ys = [x_np], [y_np]
 
-    X_t = torch.from_numpy(np.array(xs)).to(DEVICE)  # [S, seq_len, 3]
-    Y_t = torch.from_numpy(np.array(ys)).to(DEVICE)  # [S, pred_len, 3]
+    X_t = torch.from_numpy(np.array(xs)).to(DEVICE)  # [S, seq_len, 17]
+    Y_t = torch.from_numpy(np.array(ys)).to(DEVICE)  # [S, pred_len, 12]
 
     loader = DataLoader(
         TensorDataset(X_t, Y_t),
@@ -519,6 +611,10 @@ def fine_tune_on_recent_data(
             amp_scaler.step(optimizer)
             amp_scaler.update()
             ep_loss += loss.item()
+            if background:
+                time.sleep(0.25) # Yield CPU control to other processes/containers (increased from 0.08)
+        if background:
+            time.sleep(0.6) # Yield CPU control between epochs (increased from 0.3)
         print(
             f"  [fine-tune] epoch {ep+1}/{epochs}  "
             f"loss={ep_loss/len(loader):.6f}"
@@ -585,7 +681,13 @@ def _run_full_retrain_for_new_city(lat: float, lon: float) -> None:
 
 def _invalidate_cache(lat: float, lon: float) -> None:
     """Delete stale fine-tuned cache files for a coordinate."""
-    for path in [_finetuned_path(lat, lon), _finetuned_meta_path(lat, lon)]:
+    paths = [
+        _finetuned_path(lat, lon),
+        os.path.join(FINETUNED_DIR, f"finetuned_{_coord_key(lat, lon)}.pth.gz"),
+        _finetuned_meta_path(lat, lon),
+        get_data_path(lat, lon) + ".pred"
+    ]
+    for path in paths:
         if os.path.exists(path):
             os.remove(path)
 
@@ -631,12 +733,33 @@ def train_model(lat: float, lon: float):
 # ------------------------------------------------------------------ #
 
 
+def get_with_rate_limit(url: str, params: dict, timeout: float = 15) -> requests.Response:
+    max_retries = 3
+    backoff = 2.0
+    for attempt in range(max_retries):
+        response = requests.get(url, params=params, timeout=timeout)
+        if response.status_code == 429:
+            sleep_time = backoff ** attempt + 2.0
+            print(f"[RATE_LIMIT] 429 Error from API. Retrying in {sleep_time:.1f} seconds...")
+            time.sleep(sleep_time)
+            continue
+        return response
+    raise requests.HTTPError("Failed after maximum retries due to rate limits (429)")
+
+
 def scrape_last_30_days_daily_data(lat: float, lon: float):
     """
     Fetches daily weather data from the last 90 days using the Open-Meteo Archive API.
     Uses Forecast API past_days parameter as a robust fallback.
     If both fail, falls back to reading from local cached csv.
     """
+    hist_path = get_data_path(lat, lon) + ".hist"
+    if is_file_fresh(hist_path):
+        print(f"[cache HIT] Fresh daily history exists at {hist_path}, loading directly.")
+        df_hist = pd.read_csv(hist_path)
+        df_hist["date"] = pd.to_datetime(df_hist["date"])
+        return df_hist
+
     today = datetime.date.today()
     # Fetch past 95 days to ensure we have at least 90 clean daily records
     start_date = (today - datetime.timedelta(days=95)).strftime("%Y-%m-%d")
@@ -648,7 +771,7 @@ def scrape_last_30_days_daily_data(lat: float, lon: float):
         "longitude": lon,
         "start_date": start_date,
         "end_date": end_date,
-        "daily": "temperature_2m_mean,relative_humidity_2m_mean,precipitation_sum",
+        "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,precipitation_sum,wind_speed_10m_max,shortwave_radiation_sum,dew_point_2m_mean,snowfall_sum,wind_gusts_10m_max,soil_temperature_0_to_7cm_mean,soil_moisture_0_to_7cm_mean",
         "timezone": "auto"
     }
 
@@ -656,7 +779,7 @@ def scrape_last_30_days_daily_data(lat: float, lon: float):
         f"Fetching last 90 days of daily history for lat={lat}, lon={lon}...")
     
     try:
-        response = requests.get(url, params=params, timeout=15)
+        response = get_with_rate_limit(url, params, timeout=15)
         if response.status_code != 200:
             raise requests.RequestException(f"Archive API failed with status {response.status_code}")
     except Exception as e:
@@ -665,12 +788,12 @@ def scrape_last_30_days_daily_data(lat: float, lon: float):
         params = {
             "latitude": lat,
             "longitude": lon,
-            "daily": "temperature_2m_mean,relative_humidity_2m_mean,precipitation_sum",
+            "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,precipitation_sum,wind_speed_10m_max,shortwave_radiation_sum,dew_point_2m_mean,snowfall_sum,wind_gusts_10m_max,soil_temperature_0_to_7cm_mean,soil_moisture_0_to_7cm_mean",
             "past_days": 90,
             "timezone": "auto"
         }
         try:
-            response = requests.get(url, params=params, timeout=15)
+            response = get_with_rate_limit(url, params, timeout=15)
             response.raise_for_status()
         except Exception as e2:
             print(f"Warning: Forecast API failed: {e2}. Falling back to local cache...")
@@ -678,7 +801,7 @@ def scrape_last_30_days_daily_data(lat: float, lon: float):
             if not df_cache.empty:
                 print(f"[fallback cache success] Retrieved data from cached CSV for ({lat}, {lon})")
                 df_cache = df_cache.tail(90).reset_index(drop=True)
-                df_cache.to_csv(get_data_path(lat, lon) + ".hist", index=False)
+                df_cache.to_csv(hist_path, index=False)
                 return df_cache
             else:
                 raise e2
@@ -687,15 +810,24 @@ def scrape_last_30_days_daily_data(lat: float, lon: float):
     df = pd.DataFrame({
         "date": pd.to_datetime(daily.get("time")),
         "temp_mean": daily.get("temperature_2m_mean"),
+        "temp_max": daily.get("temperature_2m_max"),
+        "temp_min": daily.get("temperature_2m_min"),
         "humidity_mean": daily.get("relative_humidity_2m_mean"),
-        "precipitation": daily.get("precipitation_sum")
+        "precipitation": daily.get("precipitation_sum"),
+        "wind_speed": daily.get("wind_speed_10m_max"),
+        "shortwave_radiation": daily.get("shortwave_radiation_sum"),
+        "dew_point": daily.get("dew_point_2m_mean"),
+        "snowfall": daily.get("snowfall_sum"),
+        "wind_gusts": daily.get("wind_gusts_10m_max"),
+        "soil_temp": daily.get("soil_temperature_0_to_7cm_mean"),
+        "soil_moisture": daily.get("soil_moisture_0_to_7cm_mean")
     })
 
     df = df.ffill().bfill().dropna()
     df = df.tail(90)  # Take exact last 90 days
 
     # Save the daily history for plotting
-    df.to_csv(get_data_path(lat, lon) + ".hist", index=False)
+    df.to_csv(hist_path, index=False)
     return df
 
 
@@ -708,18 +840,27 @@ def fetch_daily_forecast(lat: float, lon: float, df_hist: pd.DataFrame = None):
     params = {
         "latitude": lat,
         "longitude": lon,
-        "daily": "temperature_2m_mean,relative_humidity_2m_mean,precipitation_sum",
+        "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,precipitation_sum,wind_speed_10m_max,shortwave_radiation_sum,dew_point_2m_mean,snowfall_sum,wind_gusts_10m_max,soil_temperature_0_to_7cm_mean,soil_moisture_0_to_7cm_mean",
         "timezone": "auto"
     }
     try:
-        response = requests.get(url, params=params, timeout=15)
+        response = get_with_rate_limit(url, params, timeout=15)
         response.raise_for_status()
         daily = response.json().get("daily", {})
         return pd.DataFrame({
             "date": pd.to_datetime(daily.get("time")),
             "temp_mean": daily.get("temperature_2m_mean"),
+            "temp_max": daily.get("temperature_2m_max"),
+            "temp_min": daily.get("temperature_2m_min"),
             "humidity_mean": daily.get("relative_humidity_2m_mean"),
-            "precipitation": daily.get("precipitation_sum")
+            "precipitation": daily.get("precipitation_sum"),
+            "wind_speed": daily.get("wind_speed_10m_max"),
+            "shortwave_radiation": daily.get("shortwave_radiation_sum"),
+            "dew_point": daily.get("dew_point_2m_mean"),
+            "snowfall": daily.get("snowfall_sum"),
+            "wind_gusts": daily.get("wind_gusts_10m_max"),
+            "soil_temp": daily.get("soil_temperature_0_to_7cm_mean"),
+            "soil_moisture": daily.get("soil_moisture_0_to_7cm_mean")
         })
     except Exception as e:
         print(f"Warning: Forecast API failed for physical forecast: {e}. Generating fallback forecast...")
@@ -727,16 +868,151 @@ def fetch_daily_forecast(lat: float, lon: float, df_hist: pd.DataFrame = None):
             last_date = df_hist["date"].max()
             fallback_dates = [last_date + datetime.timedelta(days=i) for i in range(1, 8)]
             avg_temp = df_hist["temp_mean"].tail(7).mean()
+            avg_temp_max = df_hist["temp_max"].tail(7).mean()
+            avg_temp_min = df_hist["temp_min"].tail(7).mean()
             avg_hum = df_hist["humidity_mean"].tail(7).mean()
             avg_prec = df_hist["precipitation"].tail(7).mean()
+            avg_wind = df_hist["wind_speed"].tail(7).mean()
+            avg_rad = df_hist["shortwave_radiation"].tail(7).mean()
+            avg_dew_point = df_hist["dew_point"].tail(7).mean() if "dew_point" in df_hist.columns else avg_temp - ((100 - avg_hum)/5)
+            avg_snowfall = df_hist["snowfall"].tail(7).mean() if "snowfall" in df_hist.columns else 0.0
+            avg_wind_gusts = df_hist["wind_gusts"].tail(7).mean() if "wind_gusts" in df_hist.columns else avg_wind * 1.3
+            avg_soil_temp = df_hist["soil_temp"].tail(7).mean() if "soil_temp" in df_hist.columns else avg_temp
+            avg_soil_moisture = df_hist["soil_moisture"].tail(7).mean() if "soil_moisture" in df_hist.columns else 0.25
             return pd.DataFrame({
                 "date": pd.to_datetime(fallback_dates),
                 "temp_mean": [avg_temp + np.random.uniform(-1, 1) for _ in range(7)],
+                "temp_max": [avg_temp_max + np.random.uniform(-1, 1) for _ in range(7)],
+                "temp_min": [avg_temp_min + np.random.uniform(-1, 1) for _ in range(7)],
                 "humidity_mean": [np.clip(avg_hum + np.random.uniform(-5, 5), 0, 100) for _ in range(7)],
-                "precipitation": [np.clip(avg_prec + np.random.uniform(-1, 1), 0, None) for _ in range(7)]
+                "precipitation": [np.clip(avg_prec + np.random.uniform(-1, 1), 0, None) for _ in range(7)],
+                "wind_speed": [np.clip(avg_wind + np.random.uniform(-2, 2), 0, None) for _ in range(7)],
+                "shortwave_radiation": [np.clip(avg_rad + np.random.uniform(-10, 10), 0, None) for _ in range(7)],
+                "dew_point": [avg_dew_point + np.random.uniform(-1, 1) for _ in range(7)],
+                "snowfall": [np.clip(avg_snowfall + np.random.uniform(-0.5, 0.5), 0, None) for _ in range(7)],
+                "wind_gusts": [np.clip(avg_wind_gusts + np.random.uniform(-3, 3), 0, None) for _ in range(7)],
+                "soil_temp": [avg_soil_temp + np.random.uniform(-1, 1) for _ in range(7)],
+                "soil_moisture": [np.clip(avg_soil_moisture + np.random.uniform(-0.02, 0.02), 0, 1) for _ in range(7)]
             })
         else:
             raise e
+
+
+_active_bg_updates = set()
+_bg_update_lock = threading.Lock()
+
+def trigger_background_prediction_update(lat: float, lon: float):
+    coord_key = _coord_key(lat, lon)
+    with _bg_update_lock:
+        if coord_key in _active_bg_updates:
+            print(f"[background-update] Update already in progress for {coord_key} — skipping trigger.")
+            return
+        _active_bg_updates.add(coord_key)
+        
+    def run_update():
+        try:
+            print(f"[background-update] Starting background prediction update for lat={lat}, lon={lon}...")
+            make_predictions(lat, lon, background=True, force_refresh=True)
+            print(f"[background-update] Background prediction update complete for lat={lat}, lon={lon}.")
+        except Exception as e:
+            print(f"[background-update] Error during background prediction update for lat={lat}, lon={lon}: {e}")
+        finally:
+            with _bg_update_lock:
+                _active_bg_updates.discard(coord_key)
+
+    t = threading.Thread(
+        target=run_update,
+        daemon=True,
+        name=f"bg-update-{coord_key}"
+    )
+    t.start()
+    print(f"[background-update] Spawned thread to update predictions for lat={lat}, lon={lon}")
+
+
+def trigger_ai_insights(lat: float, lon: float, df_forecast=None):
+    # Find closest city name
+    city_name = "Unknown City"
+    if _TRAINING_COORDS:
+        min_dist = float('inf')
+        for c in _TRAINING_COORDS:
+            if "lat" in c and "lon" in c:
+                dist = np.sqrt((c["lat"] - lat)**2 + (c["lon"] - lon)**2)
+                if dist < min_dist:
+                    min_dist = dist
+                    city_name = c.get("name", "Unknown City")
+                    
+    role = os.environ.get("ML_SERVICE_ROLE", "active")
+    priority = "high" if role == "active" else "low"
+    
+    print(f"[trigger-ai] Forecasting finished for {city_name} ({lat}, {lon}). Triggering AI background and normal services with priority={priority}...")
+    
+    # 4 insight types (temperature, humidity, precipitation, wind_radiation)
+    types = ["temperature", "humidity", "precipitation", "wind-radiation"]
+    
+    def get_forecast_signature(type_name: str, df) -> str:
+        if df is None:
+            return ""
+        import pandas as pd
+        if not isinstance(df, pd.DataFrame):
+            return ""
+        normalized_type = type_name.replace("-", "_").lower().strip()
+        keys_map = {
+            "temperature": "ml_pred",
+            "humidity": "ml_pred_humidity",
+            "precipitation": "ml_pred_precipitation",
+            "wind_radiation": "ml_pred_wind_speed"
+        }
+        col = keys_map.get(normalized_type, "ml_pred")
+        if col not in df.columns:
+            return ""
+        vals = []
+        for val in df[col]:
+            if val is not None and not pd.isna(val):
+                try:
+                    vals.append(f"{round(float(val), 2)}")
+                except (ValueError, TypeError):
+                    pass
+        return ",".join(vals)
+
+    # Run in a background thread to make it completely non-blocking
+    def run_triggers():
+        for t in types:
+            sig = ""
+            try:
+                sig = get_forecast_signature(t, df_forecast)
+            except Exception as e:
+                print(f"[trigger-ai] Failed to calculate signature for {t}: {e}")
+
+            # Trigger background pods
+            bg_url = f"http://scalable-ai-service-background-{t}:8010/api/ai/trigger"
+            try:
+                resp = requests.post(bg_url, json={
+                    "city": city_name,
+                    "latitude": lat,
+                    "longitude": lon,
+                    "priority": priority,
+                    "forecast_signature": sig
+                }, timeout=3.0)
+                print(f"[trigger-ai] Triggered bg {t} service: HTTP {resp.status_code}")
+            except Exception as ex:
+                print(f"[trigger-ai] Failed to trigger bg {t} service at {bg_url}: {ex}")
+                
+            # Trigger normal user-facing pods
+            normal_url = f"http://scalable-ai-service-{t}:8010/api/ai/trigger"
+            try:
+                resp = requests.post(normal_url, json={
+                    "city": city_name,
+                    "latitude": lat,
+                    "longitude": lon,
+                    "priority": priority,
+                    "forecast_signature": sig
+                }, timeout=3.0)
+                print(f"[trigger-ai] Triggered normal {t} service: HTTP {resp.status_code}")
+            except Exception as ex:
+                print(f"[trigger-ai] Failed to trigger normal {t} service at {normal_url}: {ex}")
+
+    t = threading.Thread(target=run_triggers, daemon=True, name=f"trigger-ai-{_coord_key(lat, lon)}")
+    t.start()
 
 
 # ------------------------------------------------------------------ #
@@ -744,7 +1020,7 @@ def fetch_daily_forecast(lat: float, lon: float, df_hist: pd.DataFrame = None):
 # ------------------------------------------------------------------ #
 
 
-def make_predictions(lat: float, lon: float):
+def make_predictions(lat: float, lon: float, background: bool = False, force_refresh: bool = False):
     """
     Full prediction pipeline:
 
@@ -769,6 +1045,21 @@ def make_predictions(lat: float, lon: float):
                 "Pre-trained PyTorch model or scaler parameters not loaded."
             )
 
+    pred_path = get_data_path(lat, lon) + ".pred"
+    if os.path.exists(pred_path) and not force_refresh:
+        is_fresh = is_file_fresh(pred_path, max_age_seconds=86400)
+        if is_fresh:
+            print(f"[cache HIT] Fresh forecast prediction exists at {pred_path}, loading directly.")
+            df_pred = pd.read_csv(pred_path)
+            df_pred["date"] = pd.to_datetime(df_pred["date"])
+            return df_pred
+        else:
+            print(f"[cache STALE] Stale forecast prediction exists at {pred_path} (> 1 day old). Loading instantly and triggering background update...")
+            trigger_background_prediction_update(lat, lon)
+            df_pred = pd.read_csv(pred_path)
+            df_pred["date"] = pd.to_datetime(df_pred["date"])
+            return df_pred
+
     seq_len = MODEL_CONFIG.get("seq_len", 30)
     pred_len = MODEL_CONFIG.get("output_len", 7)
 
@@ -789,24 +1080,31 @@ def make_predictions(lat: float, lon: float):
         )
 
     # ---- 3. Scale data ------------------------------------------
-    arr = _scale_df(df_hist)  # [30, 3]
+    arr = _scale_df(df_hist)  # [30, 17]
 
     # ---- 4. Get fine-tuned model (cache or fresh fine-tune) -----
-    ft_model = _load_finetuned_cache(lat, lon)
+    ft_model = None if force_refresh else _load_finetuned_cache(lat, lon)
 
     if ft_model is None:
-        print(
-            f"[cache MISS] Fine-tuning global model on last {len(df_hist)} days "
-            f"for lat={lat}, lon={lon}..."
-        )
-        ft_model = fine_tune_on_recent_data(
-            arr_scaled=arr,
-            seq_len=seq_len,
-            pred_len=pred_len,
-            epochs=10,
-            lr=5e-4,
-        )
-        _save_finetuned_cache(ft_model, lat, lon)
+        with fine_tune_lock:
+            # Double check inside the lock
+            ft_model = _load_finetuned_cache(lat, lon)
+            if ft_model is None:
+                print(
+                    f"[cache MISS] Fine-tuning global model on last {len(df_hist)} days "
+                    f"for lat={lat}, lon={lon}..."
+                )
+                ft_model = fine_tune_on_recent_data(
+                    arr_scaled=arr,
+                    seq_len=seq_len,
+                    pred_len=pred_len,
+                    epochs=10,
+                    lr=5e-4,
+                    background=background,
+                )
+                _save_finetuned_cache(ft_model, lat, lon)
+            else:
+                ft_model = ft_model.to(DEVICE)
     else:
         # Move cached model to inference device
         ft_model = ft_model.to(DEVICE)
@@ -817,20 +1115,42 @@ def make_predictions(lat: float, lon: float):
         torch.from_numpy(arr[-seq_len:])
         .unsqueeze(0)
         .to(DEVICE)
-    )  # [1, seq_len, 3]
+    )  # [1, seq_len, 17]
 
     with torch.no_grad():
-        outputs = ft_model(input_tensor)     # [1, 7, 3]
-        scaled_preds = outputs[0].cpu().numpy()  # [7, 3]
+        outputs = ft_model(input_tensor)     # [1, 7, 12]
+        scaled_preds = outputs[0].cpu().numpy()  # [7, 12]
 
     # ---- 6. Inverse-scale predictions ---------------------------
     pred_temp = scaled_preds[:, 0] * SCALER["temp_std"] + SCALER["temp_mean"]
-    pred_humidity = (
-        scaled_preds[:, 1] * SCALER["humidity_std"] + SCALER["humidity_mean"]
-    )
+    pred_temp_max = scaled_preds[:, 1] * SCALER["temp_max_std"] + SCALER["temp_max"]
+    pred_temp_min = scaled_preds[:, 2] * SCALER["temp_min_std"] + SCALER["temp_min"]
+    pred_humidity = scaled_preds[:, 3] * SCALER["humidity_std"] + SCALER["humidity_mean"]
     pred_precipitation = np.clip(
-        scaled_preds[:, 2] * SCALER["precipitation_std"] + SCALER["precipitation_mean"],
+        scaled_preds[:, 4] * SCALER["precipitation_std"] + SCALER["precipitation_mean"],
         0, None,
+    )
+    pred_wind_speed = np.clip(
+        scaled_preds[:, 5] * SCALER["wind_speed_std"] + SCALER["wind_speed"],
+        0, None,
+    )
+    pred_shortwave_radiation = np.clip(
+        scaled_preds[:, 6] * SCALER["shortwave_radiation_std"] + SCALER["shortwave_radiation"],
+        0, None,
+    )
+    pred_dew_point = scaled_preds[:, 7] * SCALER["dew_point_std"] + SCALER["dew_point"]
+    pred_snowfall = np.clip(
+        scaled_preds[:, 8] * SCALER["snowfall_std"] + SCALER["snowfall"],
+        0, None,
+    )
+    pred_wind_gusts = np.clip(
+        scaled_preds[:, 9] * SCALER["wind_gusts_std"] + SCALER["wind_gusts"],
+        0, None,
+    )
+    pred_soil_temp = scaled_preds[:, 10] * SCALER["soil_temp_std"] + SCALER["soil_temp"]
+    pred_soil_moisture = np.clip(
+        scaled_preds[:, 11] * SCALER["soil_moisture_std"] + SCALER["soil_moisture"],
+        0, 1.0,
     )
 
     # ---- 7. Fetch Open-Meteo physical forecast ------------------
@@ -838,11 +1158,24 @@ def make_predictions(lat: float, lon: float):
     df_forecast = df_forecast.head(pred_len).reset_index(drop=True)
 
     df_forecast["ml_pred"] = pred_temp[: len(df_forecast)]
+    df_forecast["ml_pred_max"] = pred_temp_max[: len(df_forecast)]
+    df_forecast["ml_pred_min"] = pred_temp_min[: len(df_forecast)]
     df_forecast["ml_pred_humidity"] = pred_humidity[: len(df_forecast)]
     df_forecast["ml_pred_precipitation"] = pred_precipitation[: len(df_forecast)]
+    df_forecast["ml_pred_wind_speed"] = pred_wind_speed[: len(df_forecast)]
+    df_forecast["ml_pred_shortwave_radiation"] = pred_shortwave_radiation[: len(df_forecast)]
+    df_forecast["ml_pred_dew_point"] = pred_dew_point[: len(df_forecast)]
+    df_forecast["ml_pred_snowfall"] = pred_snowfall[: len(df_forecast)]
+    df_forecast["ml_pred_wind_gusts"] = pred_wind_gusts[: len(df_forecast)]
+    df_forecast["ml_pred_soil_temp"] = pred_soil_temp[: len(df_forecast)]
+    df_forecast["ml_pred_soil_moisture"] = pred_soil_moisture[: len(df_forecast)]
 
     # Save the prediction result for plotting
-    df_forecast.to_csv(get_data_path(lat, lon) + ".pred", index=False)
+    df_forecast.to_csv(pred_path, index=False)
+    
+    # Trigger AI background pods
+    trigger_ai_insights(lat, lon, df_forecast)
+    
     return df_forecast
 
 
@@ -851,64 +1184,174 @@ def make_predictions(lat: float, lon: float):
 # ------------------------------------------------------------------ #
 
 
-def generate_forecast_chart(lat: float, lon: float, save_path: str):
+plot_lock = threading.Lock()
+
+
+def generate_forecast_chart(lat: float, lon: float, save_path: str, chart_type: str = "temperature"):
     """
-    Generates a daily weather forecast comparison plot (History + Forecast + ML model)
+    Generates a specific weather forecast plot (temperature, humidity, precipitation, or wind_radiation).
     """
-    # Load prediction data
-    pred_path = get_data_path(lat, lon) + ".pred"
-    if os.path.exists(pred_path):
-        df_pred = pd.read_csv(pred_path)
-        df_pred["date"] = pd.to_datetime(df_pred["date"])
-    else:
-        df_pred = make_predictions(lat, lon)
+    with plot_lock:
+        # Check if cache files are fresh (less than 24 hours old)
+        def is_file_fresh(path: str) -> bool:
+            if not os.path.exists(path):
+                return False
+            mtime = os.path.getmtime(path)
+            age = time.time() - mtime
+            return age < 86400  # 24 hours in seconds
 
-    # Load history data (last 14 days)
-    hist_path = get_data_path(lat, lon) + ".hist"
-    if os.path.exists(hist_path):
-        df_hist = pd.read_csv(hist_path)
-        df_hist["date"] = pd.to_datetime(df_hist["date"])
-    else:
-        df_hist = scrape_last_30_days_daily_data(lat, lon)
+        # Load prediction data
+        pred_path = get_data_path(lat, lon) + ".pred"
+        if is_file_fresh(pred_path):
+            df_pred = pd.read_csv(pred_path)
+            df_pred["date"] = pd.to_datetime(df_pred["date"])
+        else:
+            df_pred = make_predictions(lat, lon)
 
-    df_hist_recent = df_hist.tail(14)
+        # Load history data (last 14 days)
+        hist_path = get_data_path(lat, lon) + ".hist"
+        if is_file_fresh(hist_path):
+            df_hist = pd.read_csv(hist_path)
+            df_hist["date"] = pd.to_datetime(df_hist["date"])
+        else:
+            df_hist = scrape_last_30_days_daily_data(lat, lon)
 
-    plt.figure(figsize=(10, 5), dpi=150)
+        df_hist_recent = df_hist.tail(14)
 
-    # Plot recent history (last 14 days)
-    plt.plot(df_hist_recent["date"], df_hist_recent["temp_mean"],
-             label="Actual History (Last 14d)", color="#3a86c8", linewidth=2.5, marker="o")
+        fig, ax = plt.subplots(figsize=(10, 6))
+        try:
+            if chart_type == "temperature":
+                ax.plot(df_hist_recent["date"], df_hist_recent["temp_mean"],
+                         label="History Mean Temp", color="#3a86c8", linewidth=2, marker="o")
+                ax.plot(df_pred["date"], df_pred["temp_mean"], label="Open-Meteo Mean Temp",
+                         color="#06d6a0", linewidth=1.5, linestyle="--", marker="x")
+                ax.plot(df_pred["date"], df_pred["ml_pred"],
+                         label="ML Predicted Temp", color="#f15bb5", linewidth=2, marker="s")
+                ax.set_ylabel("Temperature (°C)", color="#f15bb5")
+                ax.tick_params(axis='y', labelcolor="#f15bb5")
 
-    # Plot open-meteo physical forecast
-    plt.plot(df_pred["date"], df_pred["temp_mean"], label="Open-Meteo Forecast",
-             color="#06d6a0", linewidth=2, linestyle="--", marker="x")
+                # Dew Point & Soil Temp (Twin Axis)
+                ax2 = ax.twinx()
+                if "dew_point" in df_hist_recent.columns:
+                    ax2.plot(df_hist_recent["date"], df_hist_recent["dew_point"],
+                             label="History Dew Point", color="#a2d2ff", linewidth=1.5, linestyle=":")
+                if "ml_pred_dew_point" in df_pred.columns:
+                    ax2.plot(df_pred["date"], df_pred["ml_pred_dew_point"],
+                             label="ML Dew Point", color="#00f5d4", linewidth=1.5, linestyle=":")
+                ax2.set_ylabel("Dew Point (°C)", color="#00f5d4")
+                ax2.tick_params(axis='y', labelcolor="#00f5d4")
+                ax2.grid(False)
 
-    # Plot fine-tuned LSTM predictions
-    plt.plot(df_pred["date"], df_pred["ml_pred"],
-             label="Fine-tuned LSTM Prediction",
-             color="#ff006e", linewidth=2.5, marker="s")
+                # Soil Temp
+                if "soil_temp" in df_hist_recent.columns:
+                    ax.plot(df_hist_recent["date"], df_hist_recent["soil_temp"],
+                             label="History Soil Temp", color="#fee440", linewidth=1.5, linestyle="-.")
+                if "ml_pred_soil_temp" in df_pred.columns:
+                    ax.plot(df_pred["date"], df_pred["ml_pred_soil_temp"],
+                             label="ML Soil Temp", color="#f15bb5", linewidth=1.5, linestyle="-.")
+                ax.set_title("Temperature, Dew Point & Soil Temp (°C)", fontsize=11, fontweight="bold")
+                # Merge legends
+                lines, labels = ax.get_legend_handles_labels()
+                lines2, labels2 = ax2.get_legend_handles_labels()
+                ax.legend(lines + lines2, labels + labels2, frameon=True, facecolor="#2a2a35", edgecolor="#444455", fontsize=7, loc="upper left")
+                ax.tick_params(axis='x', rotation=25)
 
-    # Set y-axis limits with +/- 10°C padding
-    all_temps = pd.concat([
-        df_hist_recent["temp_mean"],
-        df_pred["temp_mean"],
-        df_pred["ml_pred"]
-    ])
-    min_temp = all_temps.min()
-    max_temp = all_temps.max()
-    if not pd.isna(min_temp) and not pd.isna(max_temp):
-        plt.ylim(min_temp - 10, max_temp + 10)
+            elif chart_type == "humidity":
+                ax.plot(df_hist_recent["date"], df_hist_recent["humidity_mean"],
+                         label="History Humidity", color="#3a86c8", linewidth=2, marker="o")
+                ax.plot(df_pred["date"], df_pred["humidity_mean"], label="Open-Meteo Humidity",
+                         color="#06d6a0", linewidth=1.5, linestyle="--", marker="x")
+                ax.plot(df_pred["date"], df_pred["ml_pred_humidity"],
+                         label="ML Predicted Humidity", color="#9b5de5", linewidth=2, marker="s")
+                ax.set_ylabel("Relative Humidity (%)", color="#9b5de5")
+                ax.tick_params(axis='y', labelcolor="#9b5de5")
 
-    plt.title(
-        f"Daily Weather Forecast Comparison (Lat: {lat:.2f}, Lon: {lon:.2f})",
-        fontsize=14, fontweight="bold", pad=15)
-    plt.xlabel("Date", fontsize=11, labelpad=10)
-    plt.ylabel("Temperature (°C)", fontsize=11, labelpad=10)
+                # Soil Moisture (Twin Axis)
+                ax2 = ax.twinx()
+                if "soil_moisture" in df_hist_recent.columns:
+                    ax2.plot(df_hist_recent["date"], df_hist_recent["soil_moisture"],
+                             label="History Soil Moisture", color="#fee440", linewidth=1.5, marker=".")
+                if "ml_pred_soil_moisture" in df_pred.columns:
+                    ax2.plot(df_pred["date"], df_pred["ml_pred_soil_moisture"],
+                             label="ML Soil Moisture", color="#00f5d4", linewidth=2, marker="s")
+                ax2.set_ylabel("Soil Moisture (m³/m³)", color="#00f5d4")
+                ax2.tick_params(axis='y', labelcolor="#00f5d4")
+                ax2.grid(False)
 
-    plt.xticks(rotation=25)
-    plt.legend(frameon=True, facecolor="#2a2a35", edgecolor="#444455")
-    plt.tight_layout()
+                ax.set_title("Humidity (%) & Soil Moisture (m³/m³)", fontsize=11, fontweight="bold")
+                lines, labels = ax.get_legend_handles_labels()
+                lines2, labels2 = ax2.get_legend_handles_labels()
+                ax.legend(lines + lines2, labels + labels2, frameon=True, facecolor="#2a2a35", edgecolor="#444455", fontsize=7, loc="upper left")
+                ax.tick_params(axis='x', rotation=25)
 
-    plt.savefig(save_path, facecolor="#1e1e24", edgecolor="none")
-    plt.close()
-    print(f"Comparison chart saved successfully to {save_path}")
+            elif chart_type == "precipitation":
+                ax.plot(df_hist_recent["date"], df_hist_recent["precipitation"],
+                         label="History Precipitation", color="#3a86c8", linewidth=2, marker="o")
+                ax.plot(df_pred["date"], df_pred["precipitation"], label="Open-Meteo Precipitation",
+                         color="#06d6a0", linewidth=1.5, linestyle="--", marker="x")
+                ax.plot(df_pred["date"], df_pred["ml_pred_precipitation"],
+                         label="ML Predicted Precipitation", color="#00f5d4", linewidth=2, marker="s")
+                ax.set_ylabel("Precipitation (mm)", color="#00f5d4")
+                ax.tick_params(axis='y', labelcolor="#00f5d4")
+
+                # Snowfall (Twin Axis)
+                ax2 = ax.twinx()
+                if "snowfall" in df_hist_recent.columns:
+                    ax2.plot(df_hist_recent["date"], df_hist_recent["snowfall"],
+                             label="History Snowfall", color="#a2d2ff", linewidth=1.5, marker=".")
+                if "ml_pred_snowfall" in df_pred.columns:
+                    ax2.plot(df_pred["date"], df_pred["ml_pred_snowfall"],
+                             label="ML Snowfall", color="#f15bb5", linewidth=2, marker="s")
+                ax2.set_ylabel("Snowfall (cm)", color="#f15bb5")
+                ax2.tick_params(axis='y', labelcolor="#f15bb5")
+                ax2.grid(False)
+
+                ax.set_title("Precipitation (mm) & Snowfall (cm)", fontsize=11, fontweight="bold")
+                lines, labels = ax.get_legend_handles_labels()
+                lines2, labels2 = ax2.get_legend_handles_labels()
+                ax.legend(lines + lines2, labels + labels2, frameon=True, facecolor="#2a2a35", edgecolor="#444455", fontsize=7, loc="upper left")
+                ax.tick_params(axis='x', rotation=25)
+
+            elif chart_type == "wind_radiation":
+                ax.plot(df_hist_recent["date"], df_hist_recent["wind_speed"] if "wind_speed" in df_hist_recent.columns else np.zeros(len(df_hist_recent)),
+                         label="History Wind Speed", color="#3a86c8", linewidth=2, marker="o")
+                ax.plot(df_pred["date"], df_pred["wind_speed"] if "wind_speed" in df_pred.columns else np.zeros(len(df_pred)),
+                         label="Open-Meteo Wind Speed", color="#06d6a0", linewidth=1.5, linestyle="--", marker="x")
+                ax.plot(df_pred["date"], df_pred["ml_pred_wind_speed"] if "ml_pred_wind_speed" in df_pred.columns else np.zeros(len(df_pred)),
+                         label="ML Predicted Wind Speed", color="#fee440", linewidth=2, marker="s")
+                # Wind Gusts
+                if "wind_gusts" in df_hist_recent.columns:
+                    ax.plot(df_hist_recent["date"], df_hist_recent["wind_gusts"],
+                             label="History Wind Gusts", color="#ff006e", linewidth=1.5, linestyle=":")
+                if "ml_pred_wind_gusts" in df_pred.columns:
+                    ax.plot(df_pred["date"], df_pred["ml_pred_wind_gusts"],
+                             label="ML Wind Gusts", color="#00f5d4", linewidth=1.5, linestyle=":")
+                ax.set_ylabel("Wind / Gusts (km/h)", color="#fee440")
+                ax.tick_params(axis='y', labelcolor="#fee440")
+                
+                # Solar Radiation (Twin Axis)
+                ax2 = ax.twinx()
+                ax2.plot(df_hist_recent["date"], df_hist_recent["shortwave_radiation"] if "shortwave_radiation" in df_hist_recent.columns else np.zeros(len(df_hist_recent)),
+                         label="History Radiation", color="#a2d2ff", linewidth=1, marker=".", alpha=0.6)
+                ax2.plot(df_pred["date"], df_pred["shortwave_radiation"] if "shortwave_radiation" in df_pred.columns else np.zeros(len(df_pred)),
+                         label="Open-Meteo Radiation", color="#00bbf9", linewidth=1, linestyle=":", marker=".", alpha=0.6)
+                ax2.plot(df_pred["date"], df_pred["ml_pred_shortwave_radiation"] if "ml_pred_shortwave_radiation" in df_pred.columns else np.zeros(len(df_pred)),
+                         label="ML Predicted Radiation", color="#f15bb5", linewidth=1.5, marker="s", alpha=0.8)
+                ax2.set_ylabel("Solar Radiation (MJ/m²)", color="#f15bb5")
+                ax2.tick_params(axis='y', labelcolor="#f15bb5")
+                ax2.grid(False) # avoid overlapping grid lines
+                
+                ax.set_title("Wind/Gusts (km/h) & Radiation (MJ/m²)", fontsize=11, fontweight="bold")
+                
+                # Merge legends for twin axis
+                lines, labels = ax.get_legend_handles_labels()
+                lines2, labels2 = ax2.get_legend_handles_labels()
+                ax.legend(lines + lines2, labels + labels2, frameon=True, facecolor="#2a2a35", edgecolor="#444455", fontsize=7, loc="upper left")
+                ax.tick_params(axis='x', rotation=25)
+
+            plt.tight_layout()
+            plt.savefig(save_path, facecolor="#1e1e24", edgecolor="none")
+            print(f"Chart saved successfully to {save_path}")
+        finally:
+            plt.close(fig)
+

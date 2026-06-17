@@ -23,6 +23,48 @@
 hs_err_pid*
 replay_pid*
 .gitattributes
-.vscode/settings.json
+.vscode/
 **/.vscode/
-**/venv/
+**/*pycache*
+**/.agents
+
+# Maven build directory
+**/target/
+target/
+
+# Node/Web builds
+**/node_modules/
+node_modules/
+**/dist/
+dist/
+
+# Python virtual envs and caches
+**/*venv*
+**/__pycache__/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+**/.pytest_cache/
+.pytest_cache/
+**/*pip_cache*/
+
+# IDEs and OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Project-specific generated outputs
+**/weather_cache/
+**/pretrained/
+**/models/
+**/charts/
+ai-service/training_cities.json
+
+# Pip packages cache
+docker_pip_cache/
+ml-service/pip_cache/*
+!ml-service/pip_cache/.gitkeep
+ai-service/pip_cache/*
+!ai-service/pip_cache/.gitkeep
