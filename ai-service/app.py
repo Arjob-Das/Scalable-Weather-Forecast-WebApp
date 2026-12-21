@@ -221,20 +221,6 @@ def get_last_activity() -> float:
     return 0.0
 
 
-def get_insight_db_status(key: str) -> str | None:
-    try:
-        with closing(get_db_connection()) as conn:
-            c = conn.cursor()
-            c.execute("SELECT response FROM insights_cache WHERE key = ?", (key,))
-            row = c.fetchone()
-        if row:
-            data = json.loads(row[0])
-            return data.get("status") or "completed"
-    except Exception:
-        pass
-    return None
-
-
 def get_forecast_signature(type_name: str, ml_list: List[Dict[str, Any]]) -> str:
     if not ml_list:
         return ""

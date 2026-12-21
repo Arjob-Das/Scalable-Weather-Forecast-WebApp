@@ -144,7 +144,7 @@ def get_dynamic_model_config(quiet=True):
 
     if torch.cuda.is_available():
         try:
-            free_mem, total_mem = torch.cuda.mem_get_info(0)
+            free_mem, _ = torch.cuda.mem_get_info(0)
             free_vram_gb = free_mem / (1024 ** 3)
 
             if free_vram_gb > 6.0:

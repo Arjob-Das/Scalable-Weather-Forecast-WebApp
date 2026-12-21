@@ -42,8 +42,6 @@ _BASE = os.path.dirname(os.path.abspath(__file__))
 PRETRAINED_DIR = os.path.join(_BASE, "pretrained")
 PRETRAINED_BAKED_DIR = os.path.join(_BASE, "pretrained_baked")
 MODEL_PATH = os.path.join(PRETRAINED_DIR, "global_weather_model.pth")
-SCALER_PATH = os.path.join(PRETRAINED_DIR, "scaler_params.json")
-CONFIG_PATH = os.path.join(PRETRAINED_DIR, "model_config.json")
 CITIES_INDEX_PATH = os.path.join(PRETRAINED_DIR, "training_cities.json")
 
 
@@ -69,7 +67,7 @@ def get_dynamic_model_config():
 
     if torch.cuda.is_available():
         try:
-            free_mem, total_mem = torch.cuda.mem_get_info(0)
+            free_mem, _ = torch.cuda.mem_get_info(0)
             free_vram_gb = free_mem / (1024 ** 3)
             
             if free_vram_gb > 6.0:
