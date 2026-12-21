@@ -1,45 +1,45 @@
-FROM python:3.12-slim
+# syntax=docker/dockerfile:1.4
 
-# Install system dependencies
+# Stage 1: Build virtual environment with CPU-only PyTorch and ML dependencies.
+# Build tools (build-essential) and pip caches never enter the final runtime image.
+FROM python:3.12-slim AS builder
+
+WORKDIR /app
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt .
-COPY pip_cache/ /app/pip_cache/
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --upgrade pip && \
+    pip install torch --index-url https://download.pytorch.org/whl/cpu && \
+    pip install -r requirements.txt
 
-# Install CPU-only PyTorch.
-# The service runs inference + light fine-tuning on CPU.
-# Full CUDA training is done LOCALLY via train_local.py before this image is built.
-RUN pip install --no-cache-dir --no-index --find-links /app/pip_cache torch || \
-    pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu --no-deps
-RUN pip install --no-cache-dir --no-index --find-links /app/pip_cache -r requirements.txt || \
-    pip install --no-cache-dir -r requirements.txt --find-links /app/pip_cache
+# Stage 2: Minimal runtime image
+FROM python:3.12-slim
 
-# Clean up pip cache and build dependencies to reduce image size
-RUN rm -rf /app/pip_cache && \
-    apt-get purge -y --auto-remove build-essential && \
-    rm -rf /var/lib/apt/lists/* /tmp/* /root/.cache/pip
+WORKDIR /app
 
-# Copy application source files
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1
+
+# Copy application source files and city coordinate dataset
 COPY app.py model.py train_city.py worldcities.csv ./
 COPY weather_cache/ ./weather_cache/
 
-# Bake pre-trained model artefacts produced locally by train_local.py.
-# These MUST exist before running `docker build`:
-#   pretrained/global_weather_model.pth   — LSTM weights (128 hidden, 3 layers)
-#   pretrained/model_config.json          — architecture hyperparams
-#   pretrained/scaler_params.json         — global normalisation stats
-#   pretrained/training_cities.json       — lat/lon index of 1000 training cities
-#
-# Stored in TWO locations:
-#   /app/pretrained_baked/   — read-only source (always present in image layer)
-#   /app/pretrained/         — writable target (K8s PVC mounted here at runtime;
-#                              initContainer copies from _baked on first start)
+# Bake pre-trained artefacts produced locally by train_local.py ONCE into
+# /app/pretrained_baked/. At runtime:
+#   - K8s mounts a writable volume at /app/pretrained/ and seeds it from
+#     /app/pretrained_baked/ via an initContainer.
+#   - Docker Compose mounts ./ml-service/pretrained at /app/pretrained/.
+#   - Standalone runs fall back to /app/pretrained_baked/ automatically.
 COPY pretrained/ ./pretrained_baked/
-COPY pretrained/ ./pretrained/
+RUN mkdir -p /app/pretrained /app/models/finetuned /app/charts
 
 EXPOSE 8000
 

@@ -79,14 +79,27 @@ export const FieldDetail = ({
 
       const startTime = Date.now();
       let interval = INITIAL_INTERVAL_MS;
+      const queryParams = `city=${encodeURIComponent(
+        city
+      )}&latitude=${latitude}&longitude=${longitude}&type=${encodeURIComponent(type)}`;
+
+      let pollingStatus = false;
 
       while (!cancelled) {
         try {
-          const response = await fetch(
-            `${backendUrl}/api/weather/insights?city=${encodeURIComponent(
-              city
-            )}&latitude=${latitude}&longitude=${longitude}&type=${type}`
-          );
+          const response = pollingStatus
+            ? await fetch(`${backendUrl}/api/weather/insights/status?${queryParams}`)
+            : await fetch(`${backendUrl}/api/weather/insights?${queryParams}`, {
+                method: forecastData ? 'POST' : 'GET',
+                headers: forecastData ? { 'Content-Type': 'application/json' } : undefined,
+                body: forecastData ? JSON.stringify(forecastData) : undefined,
+              });
+
+          // If status cache entry vanished/expired during polling, re-trigger generation once
+          if (pollingStatus && response.status === 404) {
+            pollingStatus = false;
+            continue;
+          }
 
           if (!response.ok && response.status !== 202) {
             throw new Error('Failed to fetch AI insights');
@@ -95,12 +108,13 @@ export const FieldDetail = ({
           const data = await response.json();
 
           // LLM is still generating — poll the lightweight status endpoint
-          if (data.status === 'generating') {
+          if (response.status === 202 || data.status === 'generating') {
             if (Date.now() - startTime > MAX_POLL_MS) {
               setError('AI insights are taking longer than expected. Please try again later.');
               setLoading(false);
               return;
             }
+            pollingStatus = true;
             await new Promise(r => setTimeout(r, interval));
             interval = Math.min(interval * 1.5, MAX_INTERVAL_MS); // backoff
             continue;

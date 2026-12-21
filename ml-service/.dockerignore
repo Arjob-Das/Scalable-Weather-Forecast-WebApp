@@ -1,33 +1,25 @@
-# Ignore Python cache files
+# Ignore Python caches & virtual environments
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+venv/
+.venv/
+pip_cache/
 
-# Ignore version control
+# Ignore version control & IDEs
 .git
 .gitignore
-
-# Ignore IDE files
 .vscode/
 .idea/
 
-# Ignore tests
+# Ignore tests, docs & logs
 tests/
 test_*.py
-
-# Ignore documentation
 *.md
 LICENSE
-
-# Ignore build logs
 *.log
-
-# Ignore temporary files
 *.tmp
 *.bak
 
-# Ignore the models directory (mounted via hostPath at runtime)
+# Ignore runtime directories mounted as volumes
 models/
-
-# pip_cache is deliberately included (copied during deploy)
+charts/

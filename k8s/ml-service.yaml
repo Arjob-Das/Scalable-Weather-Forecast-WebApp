@@ -1,5 +1,5 @@
 ---
-# scalable-ml-service resources config
+# Active (user-facing) ML Prediction Service
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,8 +8,8 @@ metadata:
   labels:
     app: scalable-ml-service
 spec:
-  # Single replica ensures train_city.py updates are not split
-  # across pods (no distributed write conflict on shared PVC).
+  # Single replica prevents concurrent writes to shared pretrained weights
+  # during new-city adaptation (train_city.py).
   replicas: 1
   selector:
     matchLabels:
@@ -19,10 +19,80 @@ spec:
       labels:
         app: scalable-ml-service
     spec:
-      hostAliases:
-        - ip: "5.9.98.184"
-          hostnames:
-            - "api.open-meteo.com"
+      initContainers:
+        # Atomically seed the writable pretrained directory from /app/pretrained_baked/
+        # using a POSIX mkdir lock and JSON architecture verification (no race with background pod).
+        - name: init-pretrained
+          image: scalable-weather-app/ml-service:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              LOCK_DIR="/app/pretrained/.seed.lock"
+              READY_FILE="/app/pretrained/.ready"
+              LOCK_WAIT=0
+              while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+                LOCK_WAIT=$((LOCK_WAIT + 1))
+                if [ "$LOCK_WAIT" -ge 60 ]; then
+                  echo "Stale pretrained seed lock detected after 60s; reclaiming..."
+                  rmdir "$LOCK_DIR" 2>/dev/null || rm -rf "$LOCK_DIR"
+                  LOCK_WAIT=0
+                else
+                  echo "Waiting for pretrained seed lock..."
+                  sleep 1
+                fi
+              done
+              trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+
+              python3 - <<'PYEOF'
+              import json, os, shutil, sys
+
+              baked = "/app/pretrained_baked"
+              target = "/app/pretrained"
+              required = [
+                  "global_weather_model.pth",
+                  "model_config.json",
+                  "scaler_params.json",
+                  "training_cities.json",
+              ]
+
+              reseed = any(not os.path.exists(os.path.join(target, f)) for f in required)
+              if not reseed:
+                  try:
+                      with open(os.path.join(baked, "model_config.json"), "r", encoding="utf-8") as fb:
+                          bcfg = json.load(fb)
+                      with open(os.path.join(target, "model_config.json"), "r", encoding="utf-8") as ft:
+                          tcfg = json.load(ft)
+                      keys = ("input_dim", "hidden_dim", "num_layers", "output_len", "output_dim")
+                      if any(bcfg.get(k) != tcfg.get(k) for k in keys):
+                          print("Config mismatch detected; re-seeding pretrained artefacts.")
+                          reseed = True
+                  except Exception as exc:
+                      print(f"Could not compare configs ({exc}); re-seeding.")
+                      reseed = True
+
+              if reseed:
+                  print("Seeding /app/pretrained from /app/pretrained_baked (atomic replace)...")
+                  for fname in required:
+                      src = os.path.join(baked, fname)
+                      if not os.path.exists(src):
+                          print(f"WARNING: Baked artefact missing: {src}", file=sys.stderr)
+                          continue
+                      tmp = os.path.join(target, f".{fname}.tmp")
+                      dst = os.path.join(target, fname)
+                      shutil.copy2(src, tmp)
+                      os.replace(tmp, dst)
+                  print("Pretrained artefacts seeded.")
+              else:
+                  print("Pretrained artefacts already present and compatible — skipping seed.")
+              PYEOF
+
+              touch "$READY_FILE"
+          volumeMounts:
+            - name: ml-pretrained
+              mountPath: /app/pretrained
       containers:
         - name: scalable-weather-app-ml-service
           image: scalable-weather-app/ml-service:latest
@@ -36,15 +106,31 @@ spec:
               value: "__ML_TORCH_THREADS__"
             - name: ML_SERVICE_ROLE
               value: "active"
+            - name: AI_HOST
+              value: "scalable-ai-service"
+            - name: AI_BG_HOST
+              value: "scalable-ai-service-background"
+            - name: AI_PORT
+              value: "8010"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
           volumeMounts:
-            # Per-city fine-tuned cache + prediction data (persisted)
             - name: ml-models
               mountPath: /app/models
-            # Pretrained artefacts — also writable so train_city.py can
-            # update global_weather_model.pth and training_cities.json
             - name: ml-pretrained
               mountPath: /app/pretrained
-            # Charts directory (ephemeral is fine — regenerated on demand)
             - name: ml-charts
               mountPath: /app/charts
           resources:
@@ -54,44 +140,6 @@ spec:
             limits:
               cpu: "__ML_CPU_LIMIT__"
               memory: "4Gi"
-      initContainers:
-        # Copy the baked-in pretrained/ artefacts to the writable PVC
-        # on first start (when the PVC is empty).  Subsequent starts skip
-        # the copy because the marker file already exists.
-        - name: init-pretrained
-          image: scalable-weather-app/ml-service:latest
-          imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
-            - |
-              RESEED=false
-              if [ ! -f /app/pretrained/global_weather_model.pth ] || [ ! -f /app/pretrained/model_config.json ] || [ ! -f /app/pretrained/training_cities.json ] || [ ! -f /app/pretrained/scaler_params.json ]; then
-                RESEED=true
-              else
-                BAKED_DIM=$(grep -o '"input_dim":\s*[0-9]*' /app/pretrained_baked/model_config.json | grep -o '[0-9]*')
-                PVC_DIM=$(grep -o '"input_dim":\s*[0-9]*' /app/pretrained/model_config.json | grep -o '[0-9]*')
-                BAKED_HIDDEN=$(grep -o '"hidden_dim":\s*[0-9]*' /app/pretrained_baked/model_config.json | grep -o '[0-9]*')
-                PVC_HIDDEN=$(grep -o '"hidden_dim":\s*[0-9]*' /app/pretrained/model_config.json | grep -o '[0-9]*')
-                BAKED_LAYERS=$(grep -o '"num_layers":\s*[0-9]*' /app/pretrained_baked/model_config.json | grep -o '[0-9]*')
-                PVC_LAYERS=$(grep -o '"num_layers":\s*[0-9]*' /app/pretrained/model_config.json | grep -o '[0-9]*')
-                
-                if [ "$BAKED_DIM" != "$PVC_DIM" ] || [ "$BAKED_HIDDEN" != "$PVC_HIDDEN" ] || [ "$BAKED_LAYERS" != "$PVC_LAYERS" ]; then
-                  echo "Config mismatch: architectural parameters changed. Forcing re-seeding."
-                  RESEED=true
-                fi
-              fi
-
-              if [ "$RESEED" = "true" ]; then
-                echo "Initialising pretrained PVC from baked-in artefacts..."
-                cp -r /app/pretrained_baked/. /app/pretrained/
-                echo "Done."
-              else
-                echo "Pretrained PVC already initialised — skipping."
-              fi
-          volumeMounts:
-            - name: ml-pretrained
-              mountPath: /app/pretrained
       volumes:
         - name: ml-models
           hostPath:
@@ -99,11 +147,10 @@ spec:
             type: DirectoryOrCreate
         - name: ml-pretrained
           hostPath:
-            path: /data/scalable/pretrained
+            path: __WORKSPACE_ROOT__/models/ml-pretrained
             type: DirectoryOrCreate
         - name: ml-charts
           emptyDir: {}
-
 ---
 apiVersion: v1
 kind: Service
@@ -117,8 +164,8 @@ spec:
   selector:
     app: scalable-ml-service
   type: ClusterIP
-
 ---
+# Background ML Prediction Crawler (mounts pretrained weights READ-ONLY; waits for active pod seed)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -136,10 +183,28 @@ spec:
       labels:
         app: scalable-ml-service-background
     spec:
-      hostAliases:
-        - ip: "5.9.98.184"
-          hostnames:
-            - "api.open-meteo.com"
+      initContainers:
+        - name: wait-pretrained
+          image: scalable-weather-app/ml-service:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              echo "Waiting for active ML pod to seed /app/pretrained..."
+              for i in $(seq 1 90); do
+                if [ -f /app/pretrained/.ready ] && [ -f /app/pretrained/global_weather_model.pth ]; then
+                  echo "Pretrained artefacts ready."
+                  exit 0
+                fi
+                sleep 2
+              done
+              echo "Timed out waiting for /app/pretrained/.ready; falling back to baked weights."
+              exit 0
+          volumeMounts:
+            - name: ml-pretrained
+              mountPath: /app/pretrained
+              readOnly: true
       containers:
         - name: scalable-weather-app-ml-service-background
           image: scalable-weather-app/ml-service:latest
@@ -153,11 +218,32 @@ spec:
               value: "__ML_BG_TORCH_THREADS__"
             - name: ML_SERVICE_ROLE
               value: "background"
+            - name: AI_HOST
+              value: "scalable-ai-service"
+            - name: AI_BG_HOST
+              value: "scalable-ai-service-background"
+            - name: AI_PORT
+              value: "8010"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
           volumeMounts:
             - name: ml-models
               mountPath: /app/models
             - name: ml-pretrained
               mountPath: /app/pretrained
+              readOnly: true
             - name: ml-charts
               mountPath: /app/charts
           resources:
@@ -167,41 +253,6 @@ spec:
             limits:
               cpu: "__ML_BG_CPU_LIMIT__"
               memory: "3Gi"
-      initContainers:
-        - name: init-pretrained
-          image: scalable-weather-app/ml-service:latest
-          imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
-            - |
-              RESEED=false
-              if [ ! -f /app/pretrained/global_weather_model.pth ] || [ ! -f /app/pretrained/model_config.json ] || [ ! -f /app/pretrained/training_cities.json ] || [ ! -f /app/pretrained/scaler_params.json ]; then
-                RESEED=true
-              else
-                BAKED_DIM=$(grep -o '"input_dim":\s*[0-9]*' /app/pretrained_baked/model_config.json | grep -o '[0-9]*')
-                PVC_DIM=$(grep -o '"input_dim":\s*[0-9]*' /app/pretrained/model_config.json | grep -o '[0-9]*')
-                BAKED_HIDDEN=$(grep -o '"hidden_dim":\s*[0-9]*' /app/pretrained_baked/model_config.json | grep -o '[0-9]*')
-                PVC_HIDDEN=$(grep -o '"hidden_dim":\s*[0-9]*' /app/pretrained/model_config.json | grep -o '[0-9]*')
-                BAKED_LAYERS=$(grep -o '"num_layers":\s*[0-9]*' /app/pretrained_baked/model_config.json | grep -o '[0-9]*')
-                PVC_LAYERS=$(grep -o '"num_layers":\s*[0-9]*' /app/pretrained/model_config.json | grep -o '[0-9]*')
-                
-                if [ "$BAKED_DIM" != "$PVC_DIM" ] || [ "$BAKED_HIDDEN" != "$PVC_HIDDEN" ] || [ "$BAKED_LAYERS" != "$PVC_LAYERS" ]; then
-                  echo "Config mismatch: architectural parameters changed. Forcing re-seeding."
-                  RESEED=true
-                fi
-              fi
-
-              if [ "$RESEED" = "true" ]; then
-                echo "Initialising pretrained PVC from baked-in artefacts..."
-                cp -r /app/pretrained_baked/. /app/pretrained/
-                echo "Done."
-              else
-                echo "Pretrained PVC already initialised — skipping."
-              fi
-          volumeMounts:
-            - name: ml-pretrained
-              mountPath: /app/pretrained
       volumes:
         - name: ml-models
           hostPath:
@@ -209,11 +260,10 @@ spec:
             type: DirectoryOrCreate
         - name: ml-pretrained
           hostPath:
-            path: /data/scalable/pretrained
+            path: __WORKSPACE_ROOT__/models/ml-pretrained
             type: DirectoryOrCreate
         - name: ml-charts
           emptyDir: {}
-
 ---
 apiVersion: v1
 kind: Service
@@ -227,5 +277,3 @@ spec:
   selector:
     app: scalable-ml-service-background
   type: ClusterIP
-
-

@@ -11,5 +11,7 @@
 **/dist/
 **/charts/
 **/models/
-**/weather_cache/
-**/pretrained/
+weather_cache/*
+!weather_cache/.gitkeep
+pretrained/*
+!pretrained/.gitkeep

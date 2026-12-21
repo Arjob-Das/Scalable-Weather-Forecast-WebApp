@@ -1,70 +1,58 @@
-# ============================================================
-#  Scalable Weather App - Full Deploy Script
+﻿# ============================================================
+#  Scalable Weather App - Local Kubernetes Deploy Script
 #  Target: Docker Desktop Kubernetes (Windows)
 #
 #  Usage:
-#    .\deploy.ps1                              # prompts for API key
-#    .\deploy.ps1 <API_KEY>                    # key passed as positional arg
-#    .\deploy.ps1 -ApiKey <API_KEY>            # key passed as named param
-#    .\deploy.ps1 YOUR_OPENWEATHER_API_KEY                      # prompts for key + YOUR_OPENWEATHER_API_KEY
-#    .\deploy.ps1 <API_KEY> YOUR_OPENWEATHER_API_KEY            # key + YOUR_OPENWEATHER_API_KEY
-#    .\deploy.ps1 YOUR_OPENWEATHER_API_KEY <API_KEY>            # YOUR_OPENWEATHER_API_KEY + key (order flexible)
-#    .\deploy.ps1 uninstall                    # uninstalls all resources and files
+#    .\deploy.ps1                # deploy (reads .env / env vars or prompts)
+#    .\deploy.ps1 rebuild        # deep-clean project state, retrain & redeploy
+#    .\deploy.ps1 uninstall      # remove K8s namespace, project images & caches
 #
-#  Argument rules:
-#    - Any argument matching 'YOUR_OPENWEATHER_API_KEY' (case-insensitive) sets YOUR_OPENWEATHER_API_KEY mode.
-#    - Any other argument is treated as the OpenWeather API key.
+#  Secrets:
+#    Set OPENWEATHER_API_KEY (optional; Open-Meteo fallback used if blank)
+#    and POSTGRES_PASSWORD via environment variables or a local `.env` file
+#    (see `.env.example`). Secrets are applied directly as a Kubernetes Secret
+#    over stdin — tracked Git files are never modified.
 #
-#  What this script does (in order):
-#    0. Resolve OpenWeather API key (arg > prompt), inject into config files
-#    1. Install Python dependencies for training
-#    2. Run train_local.py  (CUDA pre-training - skipped if artefacts already exist)
-#    3. Build Docker images
-#    4. Create K8s namespace
-#    5. Deploy Postgres          + wait Ready
-#    6. Deploy ML Service        + wait PVCs Bound + wait Ready
-#    7. Deploy Backend           + wait Ready
-#    8. Deploy Frontend          + wait Ready
-#    9. Scrub API key from config files (always, even on failure)
+#  Steps:
+#    1. Verify prerequisites & install local Python training dependencies
+#    2. Pre-train global LSTM model locally (train_local.py — skipped if present)
+#    3. Build Docker images in parallel with BuildKit layer caching
+#    4. Create K8s namespace & apply Kubernetes Secret (weather-app-secrets)
+#    5. Deploy Postgres (PVC-backed) + wait Ready
+#    6. Deploy ML Services (active + read-only background) + wait Ready
+#    7. Deploy AI Services (consolidated active + background) + wait Ready
+#    8. Deploy Backend (standard K8s DNS + Secret refs) + wait Ready
+#    9. Deploy Frontend + wait Ready
 # ============================================================
 param(
-    [string]$Mode = "",
-    [string]$ApiKey = ""
+    [string]$Mode = ""
 )
 
 $isRebuild = $false
 $isUninstall = $false
-if ($Mode -like "uninstall") {
-    $isUninstall = $true
-}
-elseif ($Mode -like "YOUR_OPENWEATHER_API_KEY" -or $Mode -like "rebuild") {
-    $isRebuild = $true
-}
-elseif (-not [string]::IsNullOrWhiteSpace($Mode)) {
-    # Mode holds a non-rebuild positional arg — treat it as the API key
-    if ([string]::IsNullOrWhiteSpace($ApiKey)) {
-        $ApiKey = $Mode
-    }
-}
-foreach ($arg in $args) {
-    if ($arg -like "uninstall") {
+
+$allArgs = @()
+if (-not [string]::IsNullOrWhiteSpace($Mode)) { $allArgs += $Mode }
+if ($args) { $allArgs += $args }
+
+foreach ($arg in $allArgs) {
+    $norm = $arg.Trim().ToLowerInvariant()
+    if ($norm -eq "uninstall") {
         $isUninstall = $true
     }
-    elseif ($arg -like "YOUR_OPENWEATHER_API_KEY" -or $arg -like "rebuild") {
+    elseif ($norm -eq "rebuild" -or $norm -eq "-r") {
         $isRebuild = $true
     }
-    elseif (-not [string]::IsNullOrWhiteSpace($arg)) {
-        # Any other positional arg is treated as the API key (first one wins)
-        if ([string]::IsNullOrWhiteSpace($ApiKey)) {
-            $ApiKey = $arg
-        }
+    elseif (-not [string]::IsNullOrWhiteSpace($norm)) {
+        Write-Host "[!!] Ignoring unrecognized argument '$arg'. Pass secrets via OPENWEATHER_API_KEY env var or .env (never CLI args)." -ForegroundColor Yellow
     }
 }
 
 $ErrorActionPreference = "Stop"
 $NS = "scalable-weather-app"
+$SECRET_NAME = "weather-app-secrets"
 $ROOT = $PSScriptRoot
-$ML_DIR = "$ROOT\ml-service"
+$ML_DIR = Join-Path $ROOT "ml-service"
 $TOTAL = 9
 
 function Log-Step {
@@ -93,114 +81,63 @@ function Log-Fail {
     throw $msg
 }
 
-# ============================================================
-# UNINSTALL CHECK
-# ============================================================
-if ($isUninstall) {
-    Write-Host "`n============================================================" -ForegroundColor Cyan
-    Write-Host "  Scalable Weather App - Uninstalling" -ForegroundColor Cyan
-    Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host ""
+function Load-DotEnv {
+    param([string]$Path)
+    $map = @{}
+    if (Test-Path $Path) {
+        foreach ($line in (Get-Content $Path -ErrorAction SilentlyContinue)) {
+            $trimmed = $line.Trim()
+            if (-not $trimmed -or $trimmed.StartsWith("#") -or -not $trimmed.Contains("=")) { continue }
+            $parts = $trimmed.Split("=", 2)
+            $k = $parts[0].Trim()
+            $v = $parts[1].Trim().Trim('"').Trim("'")
+            if ($k) { $map[$k] = $v }
+        }
+    }
+    return $map
+}
 
-    # 1. Delete all Kubernetes resources in scalable-weather-app namespace
-    Log-Warn "Deleting Kubernetes resources in namespace '$NS'..."
-    kubectl delete namespace $NS --ignore-not-found
-    Log-OK "Kubernetes namespace '$NS' deleted."
-
-    # 2. Stop and remove docker compose containers
-    Log-Warn "Stopping and removing local Docker Compose containers..."
-    docker compose down -v --remove-orphans 2>$null | Out-Null
-    Log-OK "Local Docker Compose containers and volumes stopped/removed."
-
-    # 3. Delete all docker containers and images that are part of this project
-    Log-Warn "Removing local project Docker images and containers..."
-    $images = @(
+function Remove-ProjectDockerArtifacts {
+    Log-Warn "Removing project Docker containers and images..."
+    $projectImages = @(
         "scalable-weather-app/ml-service:latest",
         "scalable-weather-app/ai-service:latest",
         "scalable-weather-app/backend:latest",
         "scalable-weather-app/frontend:latest",
         "scalable-weather-app/postgres:15-alpine",
         "scalable-ml-service:latest",
+        "scalable-ai-service:latest",
         "scalable-backend:latest",
         "scalable-frontend:latest"
     )
-    foreach ($img in $images) {
+
+    $matchingContainers = @(docker ps -a --format "{{.ID}} {{.Names}}" 2>$null | Where-Object { $_ -match "weather_|scalable-" })
+    foreach ($entry in $matchingContainers) {
+        $cid = ($entry -split "\s+")[0]
+        if ($cid) {
+            docker rm -f $cid 2>$null | Out-Null
+        }
+    }
+
+    foreach ($img in $projectImages) {
         $exists = docker images -q $img 2>$null
         if ($exists) {
             docker rmi -f $img 2>$null | Out-Null
-            Log-OK "Docker image $img removed"
+            Log-OK "Removed Docker image $img"
         }
     }
-    docker ps -a --format "{{.ID}} {{.Names}}" |
-        Select-String "scalable-" |
-        ForEach-Object { docker rm -f ($_.Line.Split()[0]) 2>$null | Out-Null }
+}
 
-    docker images --format "{{.Repository}}:{{.Tag}}" |
-        Select-String "scalable-" |
-        ForEach-Object { docker rmi -f $_.Line 2>$null | Out-Null }
-    Log-OK "All related docker images and containers removed."
-
-    # 4. Remove all node packages, target folders, pip caches, models, pretrained data, weather_cache
-    $pathsToDelete = @(
-        "$ROOT\frontend\node_modules",
-        "$ROOT\backend\target",
-        "$ROOT\target",
-        "$ROOT\docker_pip_cache",
-        "$ROOT\ml-service\pip_cache",
-        "$ROOT\ai-service\pip_cache",
-        "$ROOT\models",
-        "$ROOT\ml-service\pretrained",
-        "$ROOT\ml-service\weather_cache"
-    )
-    foreach ($path in $pathsToDelete) {
-        if (Test-Path $path) {
-            Log-Warn "Removing workspace files at: $path..."
-            Remove-Item -Path $path -Force -Recurse -ErrorAction SilentlyContinue
-            Log-OK "$path removed."
-        }
+function Clean-DirectoryPreservingGitkeep {
+    param([string]$DirPath)
+    if (Test-Path $DirPath) {
+        Get-ChildItem -Path $DirPath -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne ".gitkeep" } |
+            Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
     }
-
-    Write-Host "`nUninstall completed successfully." -ForegroundColor Green
-    exit 0
 }
 
-# ============================================================
-# STEP 0 - Resolve OpenWeather API Key and inject it
-# ============================================================
-Write-Host "`n============================================================" -ForegroundColor Cyan
-Write-Host "  Scalable Weather App - Deployment" -ForegroundColor Cyan
-Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host ""
-
-# Use the key passed as an argument, or prompt if not provided
-if (-not [string]::IsNullOrWhiteSpace($ApiKey)) {
-    $apiKey = $ApiKey
-    Write-Host "  Using API key supplied via argument." -ForegroundColor DarkGray
-}
-else {
-    $apiKeySecure = Read-Host "Enter your OpenWeather API Key" -AsSecureString
-    $apiKey = [System.Net.NetworkCredential]::new("", $apiKeySecure).Password
-}
-
-if ([string]::IsNullOrWhiteSpace($apiKey)) {
-    Write-Host "[FAIL] No API key provided. Aborting." -ForegroundColor Red
-    exit 1
-}
-
-Write-Host "  Injecting API key into config files..." -ForegroundColor DarkGray
-python "$ROOT\manage_api_keys.py" inject $apiKey
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[FAIL] API key injection failed. Aborting." -ForegroundColor Red
-    exit 1
-}
-Write-Host "  [OK] API key injected." -ForegroundColor Green
-
-# ============================================================
-# Dynamic Resource Allocation — detect host CPU count & compute
-# per-service allocations as fractions of total cores.
-# ============================================================
 function Get-DynamicResources {
-    # Detect WSL/host CPU count (prefer WSL nproc, fall back to host logical cores)
     $totalCores = 0
     try {
         $wslResult = (wsl nproc 2>$null)
@@ -213,8 +150,7 @@ function Get-DynamicResources {
 
     Log-Info "Detected $totalCores logical CPU cores (WSL/Host)"
 
-    # Compute allocations (millicores). Memory stays fixed (model-size driven).
-    # Benchmark-derived optimal thread counts for Qwen2.5-0.5B:
+    # Benchmark-derived optimal thread counts for Qwen2.5-0.5B bfloat16:
     #   2 threads = best latency (228s) + quality (100% JSON valid)
     $alloc = @{
         ML_CPU_LIMIT        = [Math]::Max(2000, [Math]::Floor($totalCores * 0.25) * 1000)
@@ -223,24 +159,22 @@ function Get-DynamicResources {
         ML_BG_TORCH_THREADS = 1
         AI_CPU_LIMIT        = [Math]::Max(1500, [Math]::Floor($totalCores * 0.15) * 1000)
         AI_BG_CPU_LIMIT     = [Math]::Max(1000, [Math]::Floor($totalCores * 0.08) * 1000)
-        AI_TORCH_THREADS    = [Math]::Max(1, [Math]::Min(3, [Math]::Floor($totalCores / 8)))
+        AI_TORCH_THREADS    = [Math]::Max(2, [Math]::Min(3, [Math]::Floor($totalCores / 8)))
         AI_BG_TORCH_THREADS = 1
+        AI_MEM_LIMIT        = "1536Mi"
+        AI_BG_MEM_LIMIT     = "1536Mi"
         BACKEND_CPU_LIMIT   = [Math]::Max(500, [Math]::Floor($totalCores * 0.06) * 1000)
         POSTGRES_CPU_LIMIT  = [Math]::Max(500, [Math]::Floor($totalCores * 0.06) * 1000)
         MVN_THREADS         = [Math]::Max(1, [Math]::Floor($totalCores / 4))
-        AI_MEM_LIMIT        = "1024Mi"
-        AI_BG_MEM_LIMIT     = "756Mi"
     }
-    # Ensure AI threads is at least 2 for user-facing (benchmark optimal)
-    if ($alloc.AI_TORCH_THREADS -lt 2) { $alloc.AI_TORCH_THREADS = 2 }
 
     Log-Info "Resource allocation:"
-    Log-Info "  ML Service:     $($alloc.ML_CPU_LIMIT)m CPU, $($alloc.ML_TORCH_THREADS) torch threads"
-    Log-Info "  ML Background:  $($alloc.ML_BG_CPU_LIMIT)m CPU, $($alloc.ML_BG_TORCH_THREADS) torch thread"
-    Log-Info "  AI Service:     $($alloc.AI_CPU_LIMIT)m CPU, $($alloc.AI_TORCH_THREADS) torch threads"
-    Log-Info "  AI Background:  $($alloc.AI_BG_CPU_LIMIT)m CPU, $($alloc.AI_BG_TORCH_THREADS) torch thread"
-    Log-Info "  Backend:        $($alloc.BACKEND_CPU_LIMIT)m CPU, $($alloc.MVN_THREADS) maven threads"
-    Log-Info "  Postgres:       $($alloc.POSTGRES_CPU_LIMIT)m CPU"
+    Log-Info "  ML Service:     $($alloc.ML_CPU_LIMIT)m CPU, 4Gi RAM, $($alloc.ML_TORCH_THREADS) torch threads"
+    Log-Info "  ML Background:  $($alloc.ML_BG_CPU_LIMIT)m CPU, 3Gi RAM, $($alloc.ML_BG_TORCH_THREADS) torch thread"
+    Log-Info "  AI Service:     $($alloc.AI_CPU_LIMIT)m CPU, $($alloc.AI_MEM_LIMIT) RAM, $($alloc.AI_TORCH_THREADS) torch threads"
+    Log-Info "  AI Background:  $($alloc.AI_BG_CPU_LIMIT)m CPU, $($alloc.AI_BG_MEM_LIMIT) RAM, $($alloc.AI_BG_TORCH_THREADS) torch thread"
+    Log-Info "  Backend:        $($alloc.BACKEND_CPU_LIMIT)m CPU, 512Mi RAM, $($alloc.MVN_THREADS) maven threads"
+    Log-Info "  Postgres:       $($alloc.POSTGRES_CPU_LIMIT)m CPU, 1Gi RAM"
 
     return $alloc
 }
@@ -260,610 +194,407 @@ function Apply-TemplatedYaml {
     $content = $content -replace '__AI_BG_TORCH_THREADS__', "$($Alloc.AI_BG_TORCH_THREADS)"
     $content = $content -replace '__BACKEND_CPU_LIMIT__',   "$($Alloc.BACKEND_CPU_LIMIT)m"
     $content = $content -replace '__POSTGRES_CPU_LIMIT__',  "$($Alloc.POSTGRES_CPU_LIMIT)m"
+
     $rootLinux = $ROOT.Replace('\', '/')
     if ($rootLinux -match "^([A-Za-z]):/(.*)") {
         $drive = $Matches[1].ToLower()
         $rest = $Matches[2]
         $rootLinux = "/mnt/host/$drive/$rest"
     }
-    $content = $content -replace '__WORKSPACE_ROOT__',      $rootLinux
-    $tempFile = "$ROOT\.temp_applied_$(Get-Random).yaml"
-    $content | Out-File -FilePath $tempFile -Encoding utf8
-    kubectl apply -f $tempFile
-    Remove-Item $tempFile -ErrorAction SilentlyContinue
+    $content = $content -replace '__WORKSPACE_ROOT__', $rootLinux
+
+    $content | kubectl apply -f -
+    if ($LASTEXITCODE -ne 0) {
+        Log-Fail "kubectl apply failed for $YamlPath"
+    }
 }
 
-# Wrap the entire deployment in try/finally so the key is always scrubbed
-try {
-
-    # Compute dynamic resource allocations based on detected CPU count early
-    $dynAlloc = Get-DynamicResources
-
-    # Create local host directories for models/cache
-    $modelsDir = "$ROOT\models"
-    $mlModelsDir = "$modelsDir\ml-service\finetuned"
-    $aiModelsDir = "$modelsDir\ai-service\finetuned"
-    if (-not (Test-Path $modelsDir)) { New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null }
-    if (-not (Test-Path "$modelsDir\ml-service")) { New-Item -ItemType Directory -Force -Path "$modelsDir\ml-service" | Out-Null }
-    if (-not (Test-Path $mlModelsDir)) { New-Item -ItemType Directory -Force -Path $mlModelsDir | Out-Null }
-    if (-not (Test-Path "$modelsDir\ai-service")) { New-Item -ItemType Directory -Force -Path "$modelsDir\ai-service" | Out-Null }
-    if (-not (Test-Path $aiModelsDir)) { New-Item -ItemType Directory -Force -Path $aiModelsDir | Out-Null }
-
-    # Copy any existing models/history from ml-service/models to new location
-    if (Test-Path "$ML_DIR\models") {
-        Log-Info "Migrating existing models and predictions from ml-service\models to models\ml-service..."
-        Copy-Item -Path "$ML_DIR\models\*" -Destination "$modelsDir\ml-service" -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -Path "$ML_DIR\models" -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    # ============================================================
-    # STEP 1 - Install Python training dependencies
-    # ============================================================
-    Log-Step 1 "Installing Python training dependencies..."
-    Set-Location $ML_DIR
-
-    Log-Info "Installing packages from ml-service\requirements.txt..."
-    pip install -r requirements.txt
-    if ($LASTEXITCODE -ne 0) { Log-Fail "pip install -r requirements.txt failed" }
-    Log-OK "Python packages installed"
-
-    # Install CUDA-enabled PyTorch if CUDA is available and torch is not yet installed
-    Log-Info "Checking PyTorch / CUDA..."
-    $cudaAvailable = python -c "import torch; print(torch.cuda.is_available())" 2>$null
-    if ($cudaAvailable -eq "True") {
-        Log-OK "CUDA is available - PyTorch already set up correctly"
-    }
-    elseif ($null -eq $cudaAvailable -or $cudaAvailable -eq "") {
-        Log-Warn "torch not found or broken - installing CUDA 12.1 build..."
-        pip install torch --index-url https://download.pytorch.org/whl/cu121
-        if ($LASTEXITCODE -ne 0) { Log-Fail "CUDA PyTorch install failed" }
-        Log-OK "CUDA PyTorch installed"
-    }
-    else {
-        Log-Warn "PyTorch installed but CUDA not available - will train on CPU (slower)"
-    }
-
-    # Install cron and set up drop_caches crontab in WSL
-    Log-Info "Checking for WSL on Windows host..."
-    $wslCheck = wsl whoami 2>$null
-    if ($LASTEXITCODE -eq 0 -and $wslCheck) {
-        Log-Info "WSL detected. Setting up drop_caches cron job..."
-        
-        # 1. Install cron in WSL if needed
-        Log-Info "Verifying cron in WSL..."
-        wsl -u root sh -c "if command -v apt-get >/dev/null; then apt-get update -qq && apt-get install -y -qq cron; elif command -v apk >/dev/null; then apk add --no-cache cronie; fi && (service cron start || systemctl start cron || /usr/sbin/cron || true)"
-        if ($LASTEXITCODE -ne 0) { Log-Warn "WSL cron installation/start might have failed." }
-        
-        # 2. Write clear-cache.sh to /usr/local/bin/clear-cache.sh inside WSL
-        Log-Info "Deploying /usr/local/bin/clear-cache.sh in WSL..."
-        $scriptContent = Get-Content "$ROOT\clear-cache.sh" -Raw
-        $scriptContent | wsl -u root sh -c "cat > /usr/local/bin/clear-cache.sh && chmod +x /usr/local/bin/clear-cache.sh"
-        if ($LASTEXITCODE -ne 0) { Log-Fail "Failed to deploy cache clearing script in WSL" }
-        
-        # 3. Add cron job to root crontab in WSL
-        Log-Info "Configuring root crontab in WSL..."
-        wsl -u root sh -c "(crontab -l 2>/dev/null | grep -F '/usr/local/bin/clear-cache.sh' >/dev/null) || ( (crontab -l 2>/dev/null; echo '*/5 * * * * /usr/local/bin/clear-cache.sh') | crontab - )"
-        
-        # 4. Add cron job to default WSL user's crontab
-        $wslUser = (wsl whoami).Trim()
-        Log-Info "Configuring crontab for WSL user '$wslUser'..."
-        wsl -u root sh -c "(crontab -u $wslUser -l 2>/dev/null | grep -F '/usr/local/bin/clear-cache.sh' >/dev/null) || ( (crontab -u $wslUser -l 2>/dev/null; echo '*/5 * * * * /usr/local/bin/clear-cache.sh') | crontab -u $wslUser - )"
-        
-        Log-OK "WSL cron setup completed."
-    }
-    else {
-        Log-Warn "WSL not detected on Windows host. Skipping WSL cache-clearing cron setup."
-    }
-
-    # ============================================================
-    # STEP 2 - Pre-train global model (train_local.py)
-    #          Skipped automatically if all 4 artefacts already exist
-    # ============================================================
-    Log-Step 2 "Pre-training global LSTM model..."
-
-    if ($isRebuild) {
-        Log-Warn "Rebuild flag detected - performing deep clean before re-building..."
-    
-        # 1. Clean local pretrained folder
-        if (Test-Path "$ML_DIR\pretrained") {
-            Remove-Item -Path "$ML_DIR\pretrained\*" -Force -Recurse -ErrorAction SilentlyContinue
-        }
-        Log-OK "Pretrained folder cleaned."
-
-        # 2. Clean persistent host volumes and deployments
-        $existing = kubectl get namespace $NS --ignore-not-found 2>&1
-        if ($existing -match $NS) {
-            Log-Warn "Deleting K8s deployments to release volume locks..."
-            kubectl delete deployment --all -n $NS --ignore-not-found 2>&1 | Out-Null
-            Start-Sleep -Seconds 5
-        }
-
-        # 3. Clean local models folder
-        if (Test-Path "$ROOT\models") {
-            Remove-Item -Path "$ROOT\models\*" -Force -Recurse -ErrorAction SilentlyContinue
-        }
-        Log-OK "Local models folder cleaned."
-
-        # 4. Clean persistent K8s volume folder for pretrained artefacts
-        if ($existing -match $NS) {
-            $cleanupYaml = @"
-apiVersion: v1
-kind: Pod
-metadata:
-  name: vol-cleanup-all
-  namespace: $NS
-spec:
-  volumes:
-    - name: v-pretrained
-      hostPath:
-        path: /data/scalable/pretrained
-    - name: v-ai-cache
-      hostPath:
-        path: /data/scalable/ai-cache
-  containers:
-    - name: c
-      image: alpine
-      command: ["sh", "-c", "rm -rf /data-pretrained/* && rm -rf /data-ai-cache/*"]
-      volumeMounts:
-        - name: v-pretrained
-          mountPath: /data-pretrained
-        - name: v-ai-cache
-          mountPath: /data-ai-cache
-  restartPolicy: Never
-"@
-            $tempCleanup = [System.IO.Path]::GetTempFileName() + ".yaml"
-            $cleanupYaml | Out-File -FilePath $tempCleanup -Encoding utf8
-            kubectl apply -f $tempCleanup 2>$null | Out-Null
-            kubectl wait --for=condition=complete pod/vol-cleanup-all -n $NS --timeout=30s 2>$null | Out-Null
-            kubectl delete pod vol-cleanup-all -n $NS 2>$null | Out-Null
-            Remove-Item $tempCleanup -ErrorAction SilentlyContinue
-            Log-OK "Persistent K8s pretrained volume cleaned."
-        }
-
-        # 5. Delete the Kubernetes namespace to remove all pods, containers, PVCs, services, etc.
-        Log-Warn "Deleting Kubernetes namespace '$NS' (removes all pods, deployments, services, PVCs)..."
-        kubectl delete namespace $NS --ignore-not-found
-        Log-OK "Kubernetes namespace '$NS' deleted."
-
-        # 4. Stop and remove any local Docker Compose containers
-        Log-Warn "Stopping and removing local Docker Compose containers..."
-        docker compose down -v --remove-orphans 2>$null | Out-Null
-        Log-OK "Local Docker containers cleaned."
-
-        # 5. Remove local project Docker images
-        Log-Warn "Removing local project Docker images..."
-        $images = @(
-            "scalable-weather-app/ml-service:latest",
-            "scalable-weather-app/ai-service:latest",
-            "scalable-weather-app/backend:latest",
-            "scalable-weather-app/frontend:latest",
-            "scalable-weather-app/postgres:15-alpine",
-            "scalable-ml-service:latest",
-            "scalable-backend:latest",
-            "scalable-frontend:latest"
-        )
-        foreach ($img in $images) {
-            $exists = docker images -q $img 2>$null
-            if ($exists) {
-                docker rmi -f $img 2>$null | Out-Null
-                Log-OK "Docker image $img removed"
-            }
-        }
-        docker ps -a --format "{{.ID}} {{.Names}}" |
-            Select-String "scalable-" |
-            ForEach-Object { docker rm -f ($_.Line.Split()[0]) }
-
-        docker images --format "{{.Repository}}:{{.Tag}}" |
-            Select-String "scalable-" |
-            ForEach-Object { docker rmi -f $_.Line }
-        Log-OK "All related docker images and containers cleaned."
-    }
-
-    $pretrained = @(
-        "$ML_DIR\pretrained\global_weather_model.pth",
-        "$ML_DIR\pretrained\model_config.json",
-        "$ML_DIR\pretrained\scaler_params.json",
-        "$ML_DIR\pretrained\training_cities.json"
+function Apply-K8sSecret {
+    param(
+        [string]$Namespace,
+        [string]$OpenWeatherKey,
+        [string]$DbUser,
+        [string]$DbPassword
     )
-
-    $allExist = $true
-    foreach ($f in $pretrained) {
-        if (-not (Test-Path $f)) { $allExist = $false; break }
-    }
-
-    if ($allExist) {
-        Log-Warn "All pretrained artefacts already exist - skipping training."
-        Log-Info "  Delete ml-service\pretrained\ and re-run to force a fresh train."
-        foreach ($f in $pretrained) { Log-OK $f }
-    }
-    else {
-        Log-Info "Starting train_local.py - this may take a long time on GPU..."
-        Log-Info "  Training on: $(python -c "import torch; print('CUDA: ' + torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')" 2>$null)"
-        Set-Location $ML_DIR
-        python train_local.py
-
-        # Verify artefacts were produced
-        $allExist = $true
-        foreach ($f in $pretrained) {
-            if (Test-Path $f) {
-                Log-OK $f
-            }
-            else {
-                $allExist = $false
-                Log-Warn "Missing pre-trained artefact: $f"
-            }
+    $secretObj = @{
+        apiVersion = "v1"
+        kind       = "Secret"
+        metadata   = @{
+            name      = $SECRET_NAME
+            namespace = $Namespace
         }
-        if (-not $allExist) {
-            Log-Fail "train_local.py finished but is missing one or more required artefacts. Check output above."
-        }
-        Log-OK "Pre-training complete - all artefacts saved to ml-service\pretrained\"
-    }
-
-    # ============================================================
-    # STEP 3 - Build Docker images (Parallel + Local Caching)
-    # ============================================================
-    Log-Step 3 "Building Docker images..."
-    Set-Location $ROOT
-
-    # 1. Local Pip Package Caching Sync
-    $pipCacheDir = "$ROOT\docker_pip_cache"
-    if (-not (Test-Path $pipCacheDir)) {
-        New-Item -ItemType Directory -Force -Path $pipCacheDir | Out-Null
-    }
-    $mlCacheDir = "$pipCacheDir\ml-service"
-    $aiCacheDir = "$pipCacheDir\ai-service"
-    if (-not (Test-Path $mlCacheDir)) { New-Item -ItemType Directory -Force -Path $mlCacheDir | Out-Null }
-    if (-not (Test-Path $aiCacheDir)) { New-Item -ItemType Directory -Force -Path $aiCacheDir | Out-Null }
-
-    Log-Info "Syncing local pip package cache for ml-service inside python:3.12-slim container..."
-    docker run --rm -v "${mlCacheDir}:/cache" -v "${ROOT}\ml-service:/app" python:3.12-slim sh -c "pip download -d /cache torch --index-url https://download.pytorch.org/whl/cpu --no-deps && pip download -d /cache --find-links /cache -r /app/requirements.txt"
-    
-    Log-Info "Syncing local pip package cache for ai-service inside python:3.10-slim container..."
-    docker run --rm -v "${aiCacheDir}:/cache" -v "${ROOT}\ai-service:/app" python:3.10-slim sh -c "pip download -d /cache torch --index-url https://download.pytorch.org/whl/cpu --no-deps && pip download -d /cache --find-links /cache -r /app/requirements.txt"
-
-    Log-Info "Preparing pip cache build contexts..."
-    $mlContextCache = "$ROOT\ml-service\pip_cache"
-    $aiContextCache = "$ROOT\ai-service\pip_cache"
-    if (-not (Test-Path $mlContextCache)) { New-Item -ItemType Directory -Force -Path $mlContextCache | Out-Null }
-    if (-not (Test-Path $aiContextCache)) { New-Item -ItemType Directory -Force -Path $aiContextCache | Out-Null }
-    
-    Remove-Item -Path "$mlContextCache\*" -Exclude ".gitkeep" -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$aiContextCache\*" -Exclude ".gitkeep" -Force -ErrorAction SilentlyContinue
-
-    Copy-Item -Path "${mlCacheDir}\*" -Destination $mlContextCache -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path "${aiCacheDir}\*" -Destination $aiContextCache -Force -ErrorAction SilentlyContinue
-
-    # 2. Copy training_cities.json (dependency for ai-service)
-    Log-Info "Copying training_cities.json to ai-service..."
-    Copy-Item -Path "$ML_DIR\pretrained\training_cities.json" -Destination "$ROOT\ai-service\training_cities.json" -Force
-
-    # 3. Parallel Docker Builds
-    Log-Info "Starting parallel Docker builds (Redirecting logs to local build files)..."
-    $ml_out = "$ROOT\ml_build_out.log"
-    $ml_err = "$ROOT\ml_build_err.log"
-    $ai_out = "$ROOT\ai_build_out.log"
-    $ai_err = "$ROOT\ai_build_err.log"
-    $backend_out = "$ROOT\backend_build_out.log"
-    $backend_err = "$ROOT\backend_build_err.log"
-    $frontend_out = "$ROOT\frontend_build_out.log"
-    $frontend_err = "$ROOT\frontend_build_err.log"
-
-    $p1 = Start-Process -FilePath "docker" -ArgumentList "build -t scalable-weather-app/ml-service:latest ./ml-service" -NoNewWindow -RedirectStandardOutput $ml_out -RedirectStandardError $ml_err -PassThru
-    $p2 = Start-Process -FilePath "docker" -ArgumentList "build -t scalable-weather-app/ai-service:latest ./ai-service" -NoNewWindow -RedirectStandardOutput $ai_out -RedirectStandardError $ai_err -PassThru
-    $p3 = Start-Process -FilePath "docker" -ArgumentList "build --build-arg MVN_THREADS=$($dynAlloc.MVN_THREADS) -t scalable-weather-app/backend:latest ./backend" -NoNewWindow -RedirectStandardOutput $backend_out -RedirectStandardError $backend_err -PassThru
-    $p4 = Start-Process -FilePath "docker" -ArgumentList "build -t scalable-weather-app/frontend:latest ./frontend" -NoNewWindow -RedirectStandardOutput $frontend_out -RedirectStandardError $frontend_err -PassThru
-
-    Log-Info "Parallel builds running - streaming logs..."
-    $buildTasks = @(
-        @{ Process = $p1; Name = "ml-service"; Out = $ml_out; Err = $ml_err; Tag = "scalable-weather-app/ml-service:latest"; LastLineCount = 0 },
-        @{ Process = $p2; Name = "ai-service"; Out = $ai_out; Err = $ai_err; Tag = "scalable-weather-app/ai-service:latest"; LastLineCount = 0 },
-        @{ Process = $p3; Name = "backend"; Out = $backend_out; Err = $backend_err; Tag = "scalable-weather-app/backend:latest"; LastLineCount = 0 },
-        @{ Process = $p4; Name = "frontend"; Out = $frontend_out; Err = $frontend_err; Tag = "scalable-weather-app/frontend:latest"; LastLineCount = 0 }
-    )
-
-    $timeoutSeconds = 1200
-    $elapsed = 0
-    $interval = 5
-    $failed = $false
-
-    while ($elapsed -lt $timeoutSeconds) {
-        $allFinished = $true
-
-        # Stream new build log lines for each task
-        foreach ($task in $buildTasks) {
-            foreach ($logPath in @($task.Err, $task.Out)) {
-                if (Test-Path $logPath) {
-                    $allLines = @(Get-Content $logPath -ErrorAction SilentlyContinue)
-                    $currentCount = $allLines.Count
-                    $prevCount = $task.LastLineCount
-                    if ($currentCount -gt $prevCount) {
-                        $newLines = $allLines[$prevCount..($currentCount - 1)]
-                        foreach ($line in $newLines) {
-                            if ($line.Trim().Length -gt 0) {
-                                Write-Host "    [$($task.Name)] $line" -ForegroundColor DarkGray
-                            }
-                        }
-                        $task.LastLineCount = $currentCount
-                    }
-                }
-            }
-        }
-
-        foreach ($task in $buildTasks) {
-            $p = $task.Process
-            if (-not $p.HasExited) {
-                # Check if it succeeded but is lingering
-                $succeeded = $false
-                $errPath = $task.Err
-                $outPath = $task.Out
-                
-                # Look for naming success pattern in error or output log
-                foreach ($path in @($errPath, $outPath)) {
-                    if (Test-Path $path) {
-                        $content = Get-Content $path -ErrorAction SilentlyContinue
-                        if ($content) {
-                            $lastLines = $content | Select-Object -Last 10
-                            foreach ($line in $lastLines) {
-                                if ($line -like "*naming to docker.io/$($task.Tag)*done*" -or $line -like "*naming to*$($task.Name)*done*") {
-                                    $succeeded = $true
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    if ($succeeded) { break }
-                }
-
-                if ($succeeded) {
-                    Log-Warn "Docker build for $($task.Name) completed but process is lingering. Terminating process."
-                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-                    # Since we forced it to stop, set custom success flag so we don't treat it as failed
-                    $task["LingeringSuccess"] = $true
-                } else {
-                    $allFinished = $false
-                }
-            }
-        }
-        if ($allFinished) { break }
-        Start-Sleep -Seconds $interval
-        $elapsed += $interval
-    }
-
-    foreach ($task in $buildTasks) {
-        $p = $task.Process
-        $name = $task.Name
-        $isSuccess = $false
-        
-        # Check 1: clean exit or lingering-success flag
-        if ($p.HasExited) {
-            if ($p.ExitCode -eq 0 -or $task["LingeringSuccess"] -eq $true) {
-                $isSuccess = $true
-            }
-        }
-        
-        # Check 2: even if exit code was non-zero, verify logs for actual success
-        # Docker on Windows frequently returns non-zero despite a successful build
-        if (-not $isSuccess) {
-            foreach ($logPath in @($task.Err, $task.Out)) {
-                if (Test-Path $logPath) {
-                    $logContent = Get-Content $logPath -ErrorAction SilentlyContinue
-                    if ($logContent) {
-                        foreach ($line in ($logContent | Select-Object -Last 15)) {
-                            if ($line -like "*naming to docker.io/$($task.Tag)*done*" -or $line -like "*naming to*$($task.Name)*done*") {
-                                $isSuccess = $true
-                                Log-Warn "$name build process exited with non-zero code but image was built successfully (verified from logs)."
-                                break
-                            }
-                        }
-                    }
-                }
-                if ($isSuccess) { break }
-            }
-        }
-
-        # Check 3: last resort - verify the image exists in Docker
-        if (-not $isSuccess) {
-            $imgExists = docker images -q $task.Tag 2>$null
-            if ($imgExists) {
-                $isSuccess = $true
-                Log-Warn "$name build process exited with non-zero code but image exists in Docker. Treating as success."
-            }
-        }
-        
-        if (-not $isSuccess) {
-            Log-Warn "$name build failed. Logs:"
-            if (Test-Path $task.Out) { Get-Content $task.Out }
-            if (Test-Path $task.Err) { Get-Content $task.Err }
-            $failed = $true
+        type       = "Opaque"
+        stringData = @{
+            OPENWEATHER_API_KEY = $OpenWeatherKey
+            POSTGRES_USER       = $DbUser
+            POSTGRES_PASSWORD   = $DbPassword
         }
     }
-
-    if ($failed) {
-        # Print log contents before cleanup so they're visible
-        Log-Fail "Docker parallel build failed"
+    # Pipe secret JSON directly via stdin (never passed on argv or written to disk)
+    $secretObj | ConvertTo-Json -Depth 4 | kubectl apply -f - | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Log-Fail "Failed to apply Kubernetes Secret '$SECRET_NAME'"
     }
-    Log-OK "All Docker images built successfully in parallel"
+}
 
-    # Clean up build contexts and logs (after success check so logs are available for debugging)
-    Remove-Item -Path "$mlContextCache\*" -Exclude ".gitkeep" -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$aiContextCache\*" -Exclude ".gitkeep" -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $ml_out, $ml_err, $ai_out, $ai_err, $backend_out, $backend_err, $frontend_out, $frontend_err -ErrorAction SilentlyContinue
-
-    Log-Info "Pulling and tagging postgres:15-alpine..."
-    docker pull postgres:15-alpine
-    if ($LASTEXITCODE -ne 0) { Log-Fail "docker pull postgres:15-alpine failed" }
-    docker tag postgres:15-alpine scalable-weather-app/postgres:15-alpine
-    if ($LASTEXITCODE -ne 0) { Log-Fail "docker tag postgres:15-alpine failed" }
-    Log-OK "scalable-weather-app/postgres:15-alpine ready"
-
-    Log-Info "Docker Desktop K8s shares the daemon - images immediately available to cluster"
-
-    # ============================================================
-    # STEP 4 - Kubernetes namespace
-    # ============================================================
-    Log-Step 4 "Kubernetes namespace..."
-
-    $existing = kubectl get namespace $NS --ignore-not-found 2>&1
-    if ($existing -match $NS) {
-        Log-Warn "Namespace '$NS' already exists - skipping creation"
-    }
-    else {
-        kubectl create namespace $NS
-        Log-OK "Namespace '$NS' created"
-    }
-
-    # (Dynamic resources already computed at the start of try block)
-
-    # ============================================================
-    # STEP 5 - Deploy Postgres and wait until Ready
-    # ============================================================
-    Log-Step 5 "Deploying Postgres..."
-    Set-Location $ROOT
-    Apply-TemplatedYaml -YamlPath "$ROOT\k8s\postgres.yaml" -Alloc $dynAlloc
-
-    Log-Info "Waiting for Postgres deployment to be Ready (timeout 120s)..."
-    kubectl rollout status deployment/scalable-postgres -n $NS --timeout=120s
-    if ($LASTEXITCODE -ne 0) { Log-Fail "Postgres did not become Ready within 120s" }
-    Log-OK "Postgres is Ready"
-
-    # ============================================================
-    # STEP 6 - Deploy ML Service and wait until Ready
-    # ============================================================
-    Log-Step 6 "Deploying ML Service..."
-
-    Log-Warn "Deleting stale deployments to ensure clean volume re-seeding..."
-    kubectl delete deployment scalable-ml-service -n $NS --ignore-not-found
-    kubectl delete deployment scalable-ml-service-background -n $NS --ignore-not-found
-
-    Apply-TemplatedYaml -YamlPath "$ROOT\k8s\ml-service.yaml" -Alloc $dynAlloc
-
-    Log-Info "Waiting for ML Service deployment to be Ready (timeout 180s)..."
-    kubectl rollout status deployment/scalable-ml-service -n $NS --timeout=180s
-    if ($LASTEXITCODE -ne 0) { Log-Fail "ML Service did not become Ready within 180s" }
-
-    Log-Info "Waiting for Background ML Service deployment to be Ready (timeout 180s)..."
-    kubectl rollout status deployment/scalable-ml-service-background -n $NS --timeout=180s
-    if ($LASTEXITCODE -ne 0) { Log-Fail "Background ML Service did not become Ready within 180s" }
-    Log-OK "ML Services are Ready"
-
-    # ============================================================
-    # STEP 7 - Deploy AI Service and wait until Ready
-    # ============================================================
-    Log-Step 7 "Deploying AI Services (Split User & Background)..."
-
-    Log-Warn "Deleting stale monolithic AI user & background services if present..."
-    kubectl delete deployment scalable-ai-service -n $NS --ignore-not-found
-    kubectl delete deployment scalable-ai-service-background -n $NS --ignore-not-found
-
-    Apply-TemplatedYaml -YamlPath "$ROOT\k8s\ai-service.yaml" -Alloc $dynAlloc
-    
-    $aiPods = @("temperature", "humidity", "precipitation", "wind-radiation")
-    foreach ($pod in $aiPods) {
-        kubectl rollout restart deployment/scalable-ai-service-$pod -n $NS
-        kubectl rollout restart deployment/scalable-ai-service-background-$pod -n $NS
-    }
-
-    foreach ($pod in $aiPods) {
-        Log-Info "Waiting for AI Service user $pod pod to be Ready (timeout 180s)..."
-        kubectl rollout status deployment/scalable-ai-service-$pod -n $NS --timeout=180s
-        if ($LASTEXITCODE -ne 0) { Log-Fail "AI Service user $pod pod did not become Ready within 180s" }
-        
-        Log-Info "Waiting for AI Service background $pod pod to be Ready (timeout 180s)..."
-        kubectl rollout status deployment/scalable-ai-service-background-$pod -n $NS --timeout=180s
-        if ($LASTEXITCODE -ne 0) { Log-Fail "AI Service background $pod pod did not become Ready within 180s" }
-    }
-    Log-OK "AI Services are Ready"
-
-
-    # ============================================================
-    # STEP 8 - Deploy Backend and wait until Ready
-    # ============================================================
-    Log-Step 8 "Deploying Backend..."
-    Apply-TemplatedYaml -YamlPath "$ROOT\k8s\backend.yaml" -Alloc $dynAlloc
-
-    $postgresIp = kubectl get svc scalable-postgres -n $NS -o jsonpath='{.spec.clusterIP}'
-    $mlIp = kubectl get svc scalable-ml-service -n $NS -o jsonpath='{.spec.clusterIP}'
-    $aiTempIp = kubectl get svc scalable-ai-service-temperature -n $NS -o jsonpath='{.spec.clusterIP}'
-    $aiHumidIp = kubectl get svc scalable-ai-service-humidity -n $NS -o jsonpath='{.spec.clusterIP}'
-    $aiPrecipIp = kubectl get svc scalable-ai-service-precipitation -n $NS -o jsonpath='{.spec.clusterIP}'
-    $aiWindIp = kubectl get svc scalable-ai-service-wind-radiation -n $NS -o jsonpath='{.spec.clusterIP}'
-    Log-Info "DNS Bypass: Injecting postgres ClusterIP ($postgresIp), ML service ClusterIP ($mlIp), and split AI ClusterIPs..."
-    kubectl set env deployment/scalable-backend DB_HOST=$postgresIp ML_HOST=$mlIp AI_HOST=$aiTempIp AI_TEMP_HOST=$aiTempIp AI_HUMID_HOST=$aiHumidIp AI_PRECIP_HOST=$aiPrecipIp AI_WIND_HOST=$aiWindIp -n $NS
-    kubectl rollout restart deployment/scalable-backend -n $NS
-
-    Log-Info "Waiting for Backend deployment to be Ready (timeout 120s)..."
-    kubectl rollout status deployment/scalable-backend -n $NS --timeout=120s
-    if ($LASTEXITCODE -ne 0) { Log-Fail "Backend did not become Ready within 120s" }
-    Log-OK "Backend is Ready"
-
-    # ============================================================
-    # STEP 9 - Deploy Frontend and wait until Ready
-    # ============================================================
-    Log-Step 9 "Deploying Frontend..."
-    Apply-TemplatedYaml -YamlPath "$ROOT\k8s\frontend.yaml" -Alloc $dynAlloc
-    kubectl rollout restart deployment/scalable-frontend -n $NS
-
-    Log-Info "Waiting for Frontend deployment to be Ready (timeout 90s)..."
-    kubectl rollout status deployment/scalable-frontend -n $NS --timeout=90s
-    if ($LASTEXITCODE -ne 0) { Log-Fail "Frontend did not become Ready within 90s" }
-    Log-OK "Frontend is Ready"
-
-    # ============================================================
-    # SUMMARY
-    # ============================================================
-    Write-Host "`n`n============================================================" -ForegroundColor Cyan
-    Write-Host "  DEPLOYMENT COMPLETE  [$(Get-Date -f 'HH:mm:ss')]" -ForegroundColor Cyan
-    Write-Host "============================================================" -ForegroundColor Cyan
-
-    Write-Host "`n--- Pods ---" -ForegroundColor White
-    kubectl get pods -n $NS
-
-    Write-Host "`n--- Services ---" -ForegroundColor White
-    kubectl get svc -n $NS
-
-    Write-Host "`n--- PVCs ---" -ForegroundColor White
-    kubectl get pvc -n $NS
-
+# ============================================================
+# UNINSTALL MODE
+# ============================================================
+if ($isUninstall) {
     Write-Host "`n============================================================" -ForegroundColor Cyan
-    Write-Host "  Frontend   : http://localhost:30000" -ForegroundColor Green
-    Write-Host "  Backend    : http://localhost:30080" -ForegroundColor Green
-    Write-Host "  ML Service : (cluster-internal - port-forward to test)" -ForegroundColor Yellow
-    Write-Host "    kubectl port-forward -n $NS svc/scalable-ml-service 8000:8000" -ForegroundColor Yellow
-    Write-Host "    then open: http://localhost:8000/docs" -ForegroundColor Yellow
-    Write-Host "  AI Service : (cluster-internal - port-forward to test)" -ForegroundColor Yellow
-    Write-Host "    kubectl port-forward -n $NS svc/scalable-ai-service 8010:8010" -ForegroundColor Yellow
-    Write-Host "    then open: http://localhost:8010/docs" -ForegroundColor Yellow
-    
-    if ($wslCheck) {
-        Write-Host "`n--- Cache Clearing Cron Job Setup ---" -ForegroundColor White
-        Write-Host "  A cron job has been scheduled in WSL to drop caches every 5 minutes." -ForegroundColor Green
-        Write-Host "  Script Location : /usr/local/bin/clear-cache.sh" -ForegroundColor DarkGray
-        Write-Host "  Log Location    : /tmp/cache-clear.log" -ForegroundColor DarkGray
-        Write-Host "  Error Log       : /tmp/cache-clear.err" -ForegroundColor DarkGray
-        Write-Host "  How to remove it:" -ForegroundColor Yellow
-        Write-Host "    1. Remove from root crontab:   wsl -u root sh -c `"crontab -l | grep -v 'clear-cache.sh' | crontab -`"" -ForegroundColor DarkGray
-        Write-Host "    2. Remove from user crontab:   wsl sh -c `"crontab -l | grep -v 'clear-cache.sh' | crontab -`"" -ForegroundColor DarkGray
-        Write-Host "    3. Delete the script file:     wsl -u root rm /usr/local/bin/clear-cache.sh" -ForegroundColor DarkGray
-    }
+    Write-Host "  Scalable Weather App - Uninstalling" -ForegroundColor Cyan
     Write-Host "============================================================`n" -ForegroundColor Cyan
-    Write-Host "`nWaiting for 20 seconds before opening frontend...`n" -ForegroundColor Yellow
-    Start-Sleep -Seconds 20
-    Start-Process "http://localhost:30000"
 
+    Log-Warn "Deleting Kubernetes namespace '$NS'..."
+    kubectl delete namespace $NS --ignore-not-found
+    Log-OK "Kubernetes namespace '$NS' deleted."
+
+    Log-Warn "Stopping local Docker Compose stack..."
+    docker compose down -v --remove-orphans 2>$null | Out-Null
+    Log-OK "Docker Compose stack stopped."
+
+    Remove-ProjectDockerArtifacts
+
+    $pathsToDelete = @(
+        "$ROOT\frontend\node_modules",
+        "$ROOT\backend\target",
+        "$ROOT\target",
+        "$ROOT\docker_pip_cache",
+        "$ROOT\ml-service\pip_cache",
+        "$ROOT\ai-service\pip_cache",
+        "$ROOT\ai-service\training_cities.json",
+        "$ROOT\models"
+    )
+    foreach ($path in $pathsToDelete) {
+        if (Test-Path $path) {
+            Log-Warn "Removing workspace artifacts at: $path..."
+            Remove-Item -Path $path -Force -Recurse -ErrorAction SilentlyContinue
+            Log-OK "$path removed."
+        }
+    }
+    Clean-DirectoryPreservingGitkeep "$ML_DIR\pretrained"
+    Clean-DirectoryPreservingGitkeep "$ML_DIR\weather_cache"
+    Log-OK "Cleaned ml-service/pretrained and ml-service/weather_cache."
+
+    Write-Host "`nUninstall completed successfully." -ForegroundColor Green
+    exit 0
 }
-finally {
-    # ============================================================
-    # STEP 9 - Scrub API key (always runs, even on error)
-    # ============================================================
-    Write-Host "`n  Scrubbing API key from config files..." -ForegroundColor DarkGray
-    python "$ROOT\manage_api_keys.py" scrub $apiKey
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "  [OK] API key scrubbed. Config files restored to placeholders.`n" -ForegroundColor Green
+
+# ============================================================
+# DEPLOYMENT START
+# ============================================================
+Write-Host "`n============================================================" -ForegroundColor Cyan
+Write-Host "  Scalable Weather App - Local Kubernetes Deployment" -ForegroundColor Cyan
+Write-Host "============================================================`n" -ForegroundColor Cyan
+
+# Verify required CLI tools
+foreach ($tool in @("python", "docker", "kubectl")) {
+    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+        Log-Fail "Required tool '$tool' was not found in PATH. Please install it and re-run."
     }
-    else {
-        Write-Host "  [!!] WARNING: API key scrub may have failed. Run manually:`n       python manage_api_keys.py scrub <your-key>`n" -ForegroundColor Yellow
-    }
-    # Clear the key from memory
-    $apiKey = $null
+}
+
+# Resolve secrets from environment -> .env -> interactive prompt (never mutates tracked files)
+$dotenv = Load-DotEnv (Join-Path $ROOT ".env")
+
+$apiKey = $env:OPENWEATHER_API_KEY
+if ([string]::IsNullOrWhiteSpace($apiKey) -and $dotenv.ContainsKey("OPENWEATHER_API_KEY")) {
+    $apiKey = $dotenv["OPENWEATHER_API_KEY"]
+}
+if ([string]::IsNullOrWhiteSpace($apiKey)) {
+    $apiKeySecure = Read-Host "Enter your OpenWeather API Key (or press Enter to use Open-Meteo fallback)" -AsSecureString
+    $apiKey = [System.Net.NetworkCredential]::new("", $apiKeySecure).Password
     $apiKeySecure = $null
 }
+if ($null -eq $apiKey) { $apiKey = "" }
+
+$dbUser = if (-not [string]::IsNullOrWhiteSpace($env:POSTGRES_USER)) { $env:POSTGRES_USER }
+          elseif ($dotenv.ContainsKey("POSTGRES_USER") -and $dotenv["POSTGRES_USER"]) { $dotenv["POSTGRES_USER"] }
+          else { "postgres" }
+
+$dbPass = if (-not [string]::IsNullOrWhiteSpace($env:POSTGRES_PASSWORD)) { $env:POSTGRES_PASSWORD }
+          elseif ($dotenv.ContainsKey("POSTGRES_PASSWORD") -and $dotenv["POSTGRES_PASSWORD"] -and $dotenv["POSTGRES_PASSWORD"] -ne "change_me_local_dev_only") { $dotenv["POSTGRES_PASSWORD"] }
+          else { "" }
+
+$dynAlloc = Get-DynamicResources
+
+# Ensure host mount directories exist under <repo>/models/
+foreach ($dir in @(
+    "$ROOT\models\ml-service\finetuned",
+    "$ROOT\models\ml-pretrained",
+    "$ROOT\models\ai-service\finetuned",
+    "$ML_DIR\weather_cache",
+    "$ML_DIR\pretrained"
+)) {
+    if (-not (Test-Path $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+}
+
+# ============================================================
+# STEP 1 - Install Python training dependencies
+# ============================================================
+Log-Step 1 "Installing Python training dependencies..."
+Set-Location $ML_DIR
+
+Log-Info "Installing packages from ml-service\requirements.txt..."
+python -m pip install -r requirements.txt
+if ($LASTEXITCODE -ne 0) { Log-Fail "pip install -r requirements.txt failed" }
+Log-OK "Python packages installed"
+
+Log-Info "Checking PyTorch / CUDA..."
+$cudaAvailable = python -c "import torch; print(torch.cuda.is_available())" 2>$null
+if ($cudaAvailable -eq "True") {
+    Log-OK "CUDA is available in PyTorch"
+}
+else {
+    Log-Warn "CUDA not available — training will run on CPU (slower)"
+}
+
+# ============================================================
+# STEP 2 - Pre-train global model (train_local.py)
+# ============================================================
+Log-Step 2 "Pre-training global LSTM model..."
+
+if ($isRebuild) {
+    Log-Warn "Rebuild mode enabled — cleaning project state before rebuilding..."
+    Clean-DirectoryPreservingGitkeep "$ML_DIR\pretrained"
+    Log-OK "Cleaned ml-service/pretrained."
+
+    $existingNs = kubectl get namespace $NS --ignore-not-found 2>&1
+    if ($existingNs -match $NS) {
+        Log-Warn "Deleting Kubernetes namespace '$NS'..."
+        kubectl delete namespace $NS --ignore-not-found
+        Log-OK "Kubernetes namespace '$NS' deleted."
+    }
+
+    if (Test-Path "$ROOT\models") {
+        Remove-Item -Path "$ROOT\models\*" -Force -Recurse -ErrorAction SilentlyContinue
+        foreach ($dir in @("$ROOT\models\ml-service\finetuned", "$ROOT\models\ml-pretrained", "$ROOT\models\ai-service\finetuned")) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        }
+    }
+    Log-OK "Local models directory cleaned."
+
+    docker compose down -v --remove-orphans 2>$null | Out-Null
+    Remove-ProjectDockerArtifacts
+}
+
+$pretrained = @(
+    "$ML_DIR\pretrained\global_weather_model.pth",
+    "$ML_DIR\pretrained\model_config.json",
+    "$ML_DIR\pretrained\scaler_params.json",
+    "$ML_DIR\pretrained\training_cities.json"
+)
+
+$allExist = $true
+foreach ($f in $pretrained) {
+    if (-not (Test-Path $f)) { $allExist = $false; break }
+}
+
+if ($allExist) {
+    Log-Warn "All pretrained artefacts already exist — skipping training."
+    Log-Info "  Run '.\deploy.ps1 rebuild' or delete ml-service\pretrained\ to retrain."
+    foreach ($f in $pretrained) { Log-OK (Split-Path $f -Leaf) }
+}
+else {
+    Log-Info "Starting train_local.py..."
+    Set-Location $ML_DIR
+    python train_local.py
+    if ($LASTEXITCODE -ne 0) { Log-Fail "train_local.py failed" }
+
+    foreach ($f in $pretrained) {
+        if (-not (Test-Path $f)) {
+            Log-Fail "train_local.py finished but missing required artefact: $f"
+        }
+        Log-OK (Split-Path $f -Leaf)
+    }
+    Log-OK "Pre-training complete"
+}
+
+# ============================================================
+# STEP 3 - Build Docker images in parallel (BuildKit multi-stage)
+# ============================================================
+Log-Step 3 "Building Docker images in parallel..."
+Set-Location $ROOT
+$env:DOCKER_BUILDKIT = "1"
+
+# Stage training_cities.json for ai-service background crawler
+Copy-Item -Path "$ML_DIR\pretrained\training_cities.json" -Destination "$ROOT\ai-service\training_cities.json" -Force
+
+$ml_out = "$ROOT\ml_build_out.log";       $ml_err = "$ROOT\ml_build_err.log"
+$ai_out = "$ROOT\ai_build_out.log";       $ai_err = "$ROOT\ai_build_err.log"
+$backend_out = "$ROOT\backend_build_out.log"; $backend_err = "$ROOT\backend_build_err.log"
+$frontend_out = "$ROOT\frontend_build_out.log"; $frontend_err = "$ROOT\frontend_build_err.log"
+
+$p1 = Start-Process -FilePath "docker" -ArgumentList "build -t scalable-weather-app/ml-service:latest ./ml-service" -NoNewWindow -RedirectStandardOutput $ml_out -RedirectStandardError $ml_err -PassThru
+$p2 = Start-Process -FilePath "docker" -ArgumentList "build -t scalable-weather-app/ai-service:latest ./ai-service" -NoNewWindow -RedirectStandardOutput $ai_out -RedirectStandardError $ai_err -PassThru
+$p3 = Start-Process -FilePath "docker" -ArgumentList "build --build-arg MVN_THREADS=$($dynAlloc.MVN_THREADS) -t scalable-weather-app/backend:latest ./backend" -NoNewWindow -RedirectStandardOutput $backend_out -RedirectStandardError $backend_err -PassThru
+$p4 = Start-Process -FilePath "docker" -ArgumentList "build -t scalable-weather-app/frontend:latest ./frontend" -NoNewWindow -RedirectStandardOutput $frontend_out -RedirectStandardError $frontend_err -PassThru
+
+$buildTasks = @(
+    @{ Process = $p1; Name = "ml-service"; Out = $ml_out; Err = $ml_err; Tag = "scalable-weather-app/ml-service:latest" },
+    @{ Process = $p2; Name = "ai-service"; Out = $ai_out; Err = $ai_err; Tag = "scalable-weather-app/ai-service:latest" },
+    @{ Process = $p3; Name = "backend";    Out = $backend_out; Err = $backend_err; Tag = "scalable-weather-app/backend:latest" },
+    @{ Process = $p4; Name = "frontend";   Out = $frontend_out; Err = $frontend_err; Tag = "scalable-weather-app/frontend:latest" }
+)
+
+foreach ($task in $buildTasks) {
+    $task.Process.WaitForExit()
+}
+
+$failed = $false
+foreach ($task in $buildTasks) {
+    if ($task.Process.ExitCode -ne 0) {
+        Log-Warn "$($task.Name) build failed (exit $($task.Process.ExitCode)). Logs:"
+        if (Test-Path $task.Out) { Get-Content $task.Out }
+        if (Test-Path $task.Err) { Get-Content $task.Err }
+        $failed = $true
+    }
+    else {
+        Log-OK "Built $($task.Tag)"
+    }
+}
+
+Remove-Item -Path $ml_out, $ml_err, $ai_out, $ai_err, $backend_out, $backend_err, $frontend_out, $frontend_err -ErrorAction SilentlyContinue
+if ($failed) { Log-Fail "One or more Docker builds failed" }
+
+Log-Info "Ensuring postgres:15-alpine image is available..."
+docker pull postgres:15-alpine | Out-Null
+if ($LASTEXITCODE -ne 0) { Log-Fail "docker pull postgres:15-alpine failed" }
+Log-OK "postgres:15-alpine ready"
+
+# ============================================================
+# STEP 4 - Kubernetes Namespace & Secret
+# ============================================================
+Log-Step 4 "Creating Kubernetes namespace and applying Secret..."
+
+$existingNs = kubectl get namespace $NS --ignore-not-found 2>&1
+if ($existingNs -match $NS) {
+    Log-Warn "Namespace '$NS' already exists"
+}
+else {
+    kubectl create namespace $NS
+    Log-OK "Namespace '$NS' created"
+}
+
+# Preserve existing Postgres password in cluster Secret on re-deploy unless explicitly provided
+if ([string]::IsNullOrWhiteSpace($dbPass)) {
+    $existingB64 = kubectl get secret $SECRET_NAME -n $NS -o jsonpath="{.data.POSTGRES_PASSWORD}" 2>$null
+    if (-not [string]::IsNullOrWhiteSpace($existingB64)) {
+        $dbPass = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($existingB64))
+        Log-Info "Reusing existing POSTGRES_PASSWORD from cluster Secret '$SECRET_NAME'"
+    }
+    else {
+        $bytes = New-Object byte[] 18
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $dbPass = [Convert]::ToBase64String($bytes).Replace("+", "-").Replace("/", "_").TrimEnd("=")
+        Log-Info "Generated random POSTGRES_PASSWORD for cluster Secret '$SECRET_NAME'"
+    }
+}
+
+Apply-K8sSecret -Namespace $NS -OpenWeatherKey $apiKey -DbUser $dbUser -DbPassword $dbPass
+$apiKey = $null
+$dbPass = $null
+Log-OK "Kubernetes Secret '$SECRET_NAME' applied (no tracked files modified)"
+
+# ============================================================
+# STEP 5 - Deploy Postgres (PVC-backed)
+# ============================================================
+Log-Step 5 "Deploying Postgres..."
+Set-Location $ROOT
+Apply-TemplatedYaml -YamlPath "$ROOT\k8s\postgres.yaml" -Alloc $dynAlloc
+Log-Info "Waiting for Postgres deployment to be Ready (timeout 120s)..."
+kubectl rollout status deployment/scalable-postgres -n $NS --timeout=120s
+if ($LASTEXITCODE -ne 0) { Log-Fail "Postgres did not become Ready within 120s" }
+Log-OK "Postgres is Ready"
+
+# ============================================================
+# STEP 6 - Deploy ML Services (active seeds pretrained, background mounts RO)
+# ============================================================
+Log-Step 6 "Deploying ML Services..."
+Apply-TemplatedYaml -YamlPath "$ROOT\k8s\ml-service.yaml" -Alloc $dynAlloc
+kubectl rollout restart deployment/scalable-ml-service -n $NS | Out-Null
+kubectl rollout restart deployment/scalable-ml-service-background -n $NS | Out-Null
+
+Log-Info "Waiting for active ML Service to be Ready (timeout 180s)..."
+kubectl rollout status deployment/scalable-ml-service -n $NS --timeout=180s
+if ($LASTEXITCODE -ne 0) { Log-Fail "Active ML Service did not become Ready within 180s" }
+
+Log-Info "Waiting for background ML Service to be Ready (timeout 180s)..."
+kubectl rollout status deployment/scalable-ml-service-background -n $NS --timeout=180s
+if ($LASTEXITCODE -ne 0) { Log-Fail "Background ML Service did not become Ready within 180s" }
+Log-OK "ML Services are Ready"
+
+# ============================================================
+# STEP 7 - Deploy Consolidated AI Services (2 pods instead of 8)
+# ============================================================
+Log-Step 7 "Deploying consolidated AI Services..."
+
+# Clean up any legacy per-variable split AI resources from older deployments
+foreach ($legacy in @("temperature", "humidity", "precipitation", "wind-radiation")) {
+    kubectl delete deployment "scalable-ai-service-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
+    kubectl delete service "scalable-ai-service-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
+    kubectl delete deployment "scalable-ai-service-background-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
+    kubectl delete service "scalable-ai-service-background-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
+}
+
+Apply-TemplatedYaml -YamlPath "$ROOT\k8s\ai-service.yaml" -Alloc $dynAlloc
+kubectl rollout restart deployment/scalable-ai-service -n $NS | Out-Null
+kubectl rollout restart deployment/scalable-ai-service-background -n $NS | Out-Null
+
+Log-Info "Waiting for active AI Service to be Ready (timeout 240s)..."
+kubectl rollout status deployment/scalable-ai-service -n $NS --timeout=240s
+if ($LASTEXITCODE -ne 0) { Log-Fail "Active AI Service did not become Ready within 240s" }
+
+Log-Info "Waiting for background AI Service to be Ready (timeout 240s)..."
+kubectl rollout status deployment/scalable-ai-service-background -n $NS --timeout=240s
+if ($LASTEXITCODE -ne 0) { Log-Fail "Background AI Service did not become Ready within 240s" }
+Log-OK "AI Services are Ready"
+
+# ============================================================
+# STEP 8 - Deploy Backend (standard K8s DNS + Secret refs)
+# ============================================================
+Log-Step 8 "Deploying Backend..."
+Apply-TemplatedYaml -YamlPath "$ROOT\k8s\backend.yaml" -Alloc $dynAlloc
+kubectl rollout restart deployment/scalable-backend -n $NS | Out-Null
+
+Log-Info "Waiting for Backend deployment to be Ready (timeout 120s)..."
+kubectl rollout status deployment/scalable-backend -n $NS --timeout=120s
+if ($LASTEXITCODE -ne 0) { Log-Fail "Backend did not become Ready within 120s" }
+Log-OK "Backend is Ready"
+
+# ============================================================
+# STEP 9 - Deploy Frontend
+# ============================================================
+Log-Step 9 "Deploying Frontend..."
+Apply-TemplatedYaml -YamlPath "$ROOT\k8s\frontend.yaml" -Alloc $dynAlloc
+kubectl rollout restart deployment/scalable-frontend -n $NS | Out-Null
+
+Log-Info "Waiting for Frontend deployment to be Ready (timeout 90s)..."
+kubectl rollout status deployment/scalable-frontend -n $NS --timeout=90s
+if ($LASTEXITCODE -ne 0) { Log-Fail "Frontend did not become Ready within 90s" }
+Log-OK "Frontend is Ready"
+
+# ============================================================
+# SUMMARY
+# ============================================================
+Write-Host "`n============================================================" -ForegroundColor Cyan
+Write-Host "  DEPLOYMENT COMPLETE  [$(Get-Date -f 'HH:mm:ss')]" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+
+Write-Host "`n--- Pods ---" -ForegroundColor White
+kubectl get pods -n $NS
+
+Write-Host "`n--- Services ---" -ForegroundColor White
+kubectl get svc -n $NS
+
+Write-Host "`n--- PVCs ---" -ForegroundColor White
+kubectl get pvc -n $NS
+
+Write-Host "`n============================================================" -ForegroundColor Cyan
+Write-Host "  Frontend   : http://localhost:30000" -ForegroundColor Green
+Write-Host "  Backend    : http://localhost:30080" -ForegroundColor Green
+Write-Host "  ML Service : kubectl port-forward -n $NS svc/scalable-ml-service 8000:8000" -ForegroundColor Yellow
+Write-Host "  AI Service : kubectl port-forward -n $NS svc/scalable-ai-service 8010:8010" -ForegroundColor Yellow
+Write-Host "============================================================`n" -ForegroundColor Cyan

@@ -256,11 +256,11 @@
         </profile>
 
         <!-- ===================================================== -->
-        <!-- Inject API key: asks for key, replaces placeholders    -->
-        <!-- Usage: mvn -Pinject-key                               -->
+        <!-- Configure local untracked .env file (interactive)     -->
+        <!-- Usage: mvn -Pconfigure-env                            -->
         <!-- ===================================================== -->
         <profile>
-            <id>inject-key</id>
+            <id>configure-env</id>
             <build>
                 <defaultGoal>initialize</defaultGoal>
                 <plugins>
@@ -269,7 +269,7 @@
                         <artifactId>exec-maven-plugin</artifactId>
                         <executions>
                             <execution>
-                                <id>run-inject-key</id>
+                                <id>run-configure-env</id>
                                 <phase>initialize</phase>
                                 <goals>
                                     <goal>exec</goal>
@@ -280,7 +280,7 @@
                                     <useMavenLogger>false</useMavenLogger>
                                     <arguments>
                                         <argument>manage_api_keys.py</argument>
-                                        <argument>inject</argument>
+                                        <argument>init-env</argument>
                                     </arguments>
                                 </configuration>
                             </execution>
@@ -291,11 +291,11 @@
         </profile>
 
         <!-- ===================================================== -->
-        <!-- Scrub API key: asks for key, restores all placeholders -->
-        <!-- Usage: mvn -Pscrub-key                                -->
+        <!-- Apply Kubernetes Secret via stdin (no tracked edits)  -->
+        <!-- Usage: mvn -Papply-k8s-secret                         -->
         <!-- ===================================================== -->
         <profile>
-            <id>scrub-key</id>
+            <id>apply-k8s-secret</id>
             <build>
                 <defaultGoal>initialize</defaultGoal>
                 <plugins>
@@ -304,7 +304,7 @@
                         <artifactId>exec-maven-plugin</artifactId>
                         <executions>
                             <execution>
-                                <id>run-scrub-key</id>
+                                <id>run-apply-k8s-secret</id>
                                 <phase>initialize</phase>
                                 <goals>
                                     <goal>exec</goal>
@@ -315,7 +315,7 @@
                                     <useMavenLogger>false</useMavenLogger>
                                     <arguments>
                                         <argument>manage_api_keys.py</argument>
-                                        <argument>scrub</argument>
+                                        <argument>apply-k8s-secret</argument>
                                     </arguments>
                                 </configuration>
                             </execution>

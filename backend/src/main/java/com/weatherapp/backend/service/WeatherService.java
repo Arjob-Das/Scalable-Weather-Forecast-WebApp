@@ -2,131 +2,214 @@ package com.weatherapp.backend.service;
 
 import com.weatherapp.backend.model.WeatherQuery;
 import com.weatherapp.backend.repository.WeatherQueryRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.ResponseEntity;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
-import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestTemplate;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.web.util.UriComponentsBuilder;
+
+import java.net.URI;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 @Service
 @SuppressWarnings("unchecked")
 public class WeatherService {
 
+    private static final Logger log = LoggerFactory.getLogger(WeatherService.class);
+
+    private static final Set<String> ALLOWED_TYPES = Set.of(
+            "temperature", "humidity", "precipitation", "wind_radiation");
+
+    private static final long FORECAST_CACHE_TTL_SECONDS = 900; // 15 minutes
+    private static final int FORECAST_CACHE_MAX_ENTRIES = 256;
+
+    private record CachedForecast(Map<String, Object> data, Instant cachedAt) {
+        boolean isFresh() {
+            return Instant.now().isBefore(cachedAt.plusSeconds(FORECAST_CACHE_TTL_SECONDS));
+        }
+    }
+
     private final WeatherQueryRepository repository;
     private final RestTemplate restTemplate;
     // Separate RestTemplate for AI service with a long read timeout
-    // (LLM inference on CPU can take 2-4 minutes).
+    // (CPU LLM inference can take 2-4 minutes).
     private final RestTemplate aiRestTemplate;
+    private final ConcurrentHashMap<String, CachedForecast> forecastCache = new ConcurrentHashMap<>();
 
     @Value("${ml.service.url:http://localhost:8000}")
     private String mlServiceUrl;
 
-    @Value("${openweather.api.key:YOUR_OPENWEATHER_API_KEY}")
+    @Value("${openweather.api.key:}")
     private String openWeatherApiKey;
 
     @Value("${ai.service.url:http://localhost:8010}")
     private String aiServiceUrl;
 
-    @Value("${ai.service.temperature.url:http://localhost:8010}")
-    private String aiTemperatureUrl;
-
-    @Value("${ai.service.humidity.url:http://localhost:8010}")
-    private String aiHumidityUrl;
-
-    @Value("${ai.service.precipitation.url:http://localhost:8010}")
-    private String aiPrecipitationUrl;
-
-    @Value("${ai.service.wind-radiation.url:http://localhost:8010}")
-    private String aiWindRadiationUrl;
-
     public WeatherService(WeatherQueryRepository repository) {
         this.repository = repository;
-        this.restTemplate = new RestTemplate();
+
+        SimpleClientHttpRequestFactory defaultFactory = new SimpleClientHttpRequestFactory();
+        defaultFactory.setConnectTimeout(10_000);
+        defaultFactory.setReadTimeout(60_000);
+        this.restTemplate = new RestTemplate(defaultFactory);
 
         SimpleClientHttpRequestFactory aiFactory = new SimpleClientHttpRequestFactory();
-        aiFactory.setConnectTimeout(10_000); // 10 s connect
-        aiFactory.setReadTimeout(360_000); // 6 min read (covers full LLM generation)
+        aiFactory.setConnectTimeout(10_000);
+        aiFactory.setReadTimeout(360_000);
         this.aiRestTemplate = new RestTemplate(aiFactory);
+    }
+
+    /**
+     * Build a URI whose query values are expanded as URI variables and encoded strictly, so user-supplied
+     * text (city names containing '&', '+', '#', spaces, non-ASCII, ...) can never alter the query structure.
+     */
+    private static URI buildQueryUri(String baseUrl, Map<String, Object> params) {
+        UriComponentsBuilder builder = UriComponentsBuilder.fromHttpUrl(baseUrl);
+        for (String name : params.keySet()) {
+            builder.queryParam(name, "{" + name + "}");
+        }
+        return builder.encode().buildAndExpand(params).toUri();
+    }
+
+    private static Map<String, Object> params(Object... keyValues) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < keyValues.length; i += 2) {
+            map.put(String.valueOf(keyValues[i]), keyValues[i + 1]);
+        }
+        return map;
+    }
+
+    private boolean hasOpenWeatherApiKey() {
+        return openWeatherApiKey != null
+                && !openWeatherApiKey.isBlank()
+                && !"YOUR_OPENWEATHER_API_KEY".equals(openWeatherApiKey.trim());
+    }
+
+    public String normalizeAndValidateType(String type) {
+        if (type == null || type.isBlank()) {
+            return "temperature";
+        }
+        String normalized = type.toLowerCase(Locale.ROOT).replace("-", "_").trim();
+        if (!ALLOWED_TYPES.contains(normalized)) {
+            throw new IllegalArgumentException(
+                    "Invalid weather type '" + type + "'. Allowed values: " + ALLOWED_TYPES);
+        }
+        return normalized;
+    }
+
+    public void validateCoordinates(Double lat, Double lon) {
+        if (lat == null || lon == null || Double.isNaN(lat) || Double.isNaN(lon)
+                || lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+            throw new IllegalArgumentException(
+                    "Invalid coordinates: latitude must be in [-90, 90] and longitude in [-180, 180]");
+        }
+    }
+
+    private String coordCacheKey(double lat, double lon) {
+        return String.format(Locale.ROOT, "%.2f_%.2f", lat, lon);
+    }
+
+    private void putForecastCache(double lat, double lon, Map<String, Object> forecast) {
+        if (forecastCache.size() >= FORECAST_CACHE_MAX_ENTRIES) {
+            forecastCache.entrySet().removeIf(entry -> !entry.getValue().isFresh());
+            if (forecastCache.size() >= FORECAST_CACHE_MAX_ENTRIES) {
+                forecastCache.clear();
+            }
+        }
+        forecastCache.put(coordCacheKey(lat, lon), new CachedForecast(forecast, Instant.now()));
+    }
+
+    private Map<String, Object> getCachedForecast(double lat, double lon) {
+        String key = coordCacheKey(lat, lon);
+        CachedForecast cached = forecastCache.get(key);
+        if (cached != null) {
+            if (cached.isFresh()) {
+                return cached.data();
+            }
+            forecastCache.remove(key);
+        }
+        return null;
     }
 
     public Map<String, Object> geocodeCity(String cityName) {
         if (cityName == null || cityName.trim().isEmpty()) {
-            throw new RuntimeException("City name cannot be empty");
+            throw new IllegalArgumentException("City name cannot be empty");
         }
 
-        // Clean and tokenize the input query
         String cleanedName = cityName.replaceAll("[^a-zA-Z0-9\\s,-]", "");
         String[] tokens = cleanedName.trim().split("[\\s,-]+");
         if (tokens.length == 0 || tokens[0].isEmpty()) {
-            throw new RuntimeException("City name cannot be empty");
+            throw new IllegalArgumentException("City name cannot be empty");
         }
 
-        // Build regex pattern from tokens: token1.*token2.*token3
         StringBuilder regexPatternBuilder = new StringBuilder();
         for (int i = 0; i < tokens.length; i++) {
             if (i > 0) {
                 regexPatternBuilder.append(".*");
             }
-            regexPatternBuilder.append(java.util.regex.Pattern.quote(tokens[i].toLowerCase()));
+            regexPatternBuilder.append(Pattern.quote(tokens[i].toLowerCase(Locale.ROOT)));
         }
-        java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(regexPatternBuilder.toString(),
-                java.util.regex.Pattern.CASE_INSENSITIVE);
+        Pattern pattern = Pattern.compile(regexPatternBuilder.toString(), Pattern.CASE_INSENSITIVE);
 
-        // Try OpenWeather first
-        String apiSearchTerm = cityName;
-        if (cityName.contains(",")) {
-            apiSearchTerm = cityName.split(",")[0].trim();
-        }
+        String apiSearchTerm = cityName.contains(",") ? cityName.split(",")[0].trim() : cityName.trim();
 
-        try {
-            String encodedCity = java.net.URLEncoder.encode(apiSearchTerm, java.nio.charset.StandardCharsets.UTF_8);
-            String geocodeUrl = "https://api.openweathermap.org/geo/1.0/direct?q=" + encodedCity + "&limit=10&appid="
-                    + openWeatherApiKey;
-            ResponseEntity<List> response = restTemplate.getForEntity(geocodeUrl, List.class);
-            if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null
-                    && !response.getBody().isEmpty()) {
-                List<Map<String, Object>> results = (List<Map<String, Object>>) response.getBody();
-                Map<String, Object> bestMatch = findBestMatchOpenWeather(results, cityName, tokens[0], pattern);
-                if (bestMatch != null) {
-                    return bestMatch;
+        // Try OpenWeather first when API key is configured
+        if (hasOpenWeatherApiKey()) {
+            try {
+                URI geocodeUri = buildQueryUri("https://api.openweathermap.org/geo/1.0/direct",
+                        params("q", apiSearchTerm, "limit", 10, "appid", openWeatherApiKey));
+                ResponseEntity<List> response = restTemplate.getForEntity(geocodeUri, List.class);
+                if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null
+                        && !response.getBody().isEmpty()) {
+                    List<Map<String, Object>> results = (List<Map<String, Object>>) response.getBody();
+                    Map<String, Object> bestMatch = findBestMatchOpenWeather(results, tokens[0], pattern);
+                    if (bestMatch != null) {
+                        return bestMatch;
+                    }
                 }
+            } catch (Exception e) {
+                log.warn("OpenWeather geocoding failed, falling back to Open-Meteo: {}", e.getMessage());
             }
-        } catch (Exception e) {
-            System.err
-                    .println("Warning: OpenWeather geocoding failed, trying fallback to Open-Meteo: " + e.getMessage());
         }
 
         // Fallback to Open-Meteo Geocoding
         try {
-            String encodedCity = java.net.URLEncoder.encode(apiSearchTerm, java.nio.charset.StandardCharsets.UTF_8);
-            String openMeteoGeocodeUrl = "https://geocoding-api.open-meteo.com/v1/search?name=" + encodedCity
-                    + "&count=20&language=en&format=json";
-            Map<String, Object> response = restTemplate.getForObject(openMeteoGeocodeUrl, Map.class);
+            URI openMeteoGeocodeUri = buildQueryUri("https://geocoding-api.open-meteo.com/v1/search",
+                    params("name", apiSearchTerm, "count", 20, "language", "en", "format", "json"));
+            Map<String, Object> response = restTemplate.getForObject(openMeteoGeocodeUri, Map.class);
             if (response != null && response.containsKey("results")) {
                 List<Map<String, Object>> results = (List<Map<String, Object>>) response.get("results");
                 if (results != null && !results.isEmpty()) {
-                    Map<String, Object> bestMatch = findBestMatchOpenMeteo(results, cityName, tokens[0], pattern);
+                    Map<String, Object> bestMatch = findBestMatchOpenMeteo(results, tokens[0], pattern);
                     if (bestMatch != null) {
                         return bestMatch;
                     }
                 }
             }
         } catch (Exception e) {
-            System.err.println("Error: Open-Meteo fallback geocoding failed: " + e.getMessage());
+            log.error("Open-Meteo fallback geocoding failed: {}", e.getMessage());
         }
 
         throw new RuntimeException("City not found or geocoding services unavailable: " + cityName);
     }
 
-    private Map<String, Object> findBestMatchOpenWeather(List<Map<String, Object>> results, String fullQuery,
-            String firstToken, java.util.regex.Pattern pattern) {
+    private Map<String, Object> findBestMatchOpenWeather(List<Map<String, Object>> results,
+            String firstToken, Pattern pattern) {
         Map<String, Object> exactMatch = null;
         Map<String, Object> regexMatch = null;
 
@@ -138,26 +221,19 @@ public class WeatherService {
             String countryName = countryCode;
             if (countryCode != null) {
                 try {
-                    countryName = java.util.Locale.of("", countryCode).getDisplayCountry(java.util.Locale.US);
-                } catch (Exception e) {
-                    // Ignore
+                    countryName = Locale.of("", countryCode).getDisplayCountry(Locale.US);
+                } catch (Exception ignored) {
+                    // keep country code
                 }
             }
 
             String fullName = name + ", " + (state != null ? state + ", " : "") + countryName;
 
-            // Check exact name match (case-insensitive) for the first token
-            if (name != null && name.equalsIgnoreCase(firstToken)) {
-                if (exactMatch == null) {
-                    exactMatch = result;
-                }
+            if (name != null && name.equalsIgnoreCase(firstToken) && exactMatch == null) {
+                exactMatch = result;
             }
-
-            // Check regex match against the full name
-            if (pattern.matcher(fullName).find()) {
-                if (regexMatch == null) {
-                    regexMatch = result;
-                }
+            if (pattern.matcher(fullName).find() && regexMatch == null) {
+                regexMatch = result;
             }
         }
 
@@ -172,8 +248,8 @@ public class WeatherService {
         return locationData;
     }
 
-    private Map<String, Object> findBestMatchOpenMeteo(List<Map<String, Object>> results, String fullQuery,
-            String firstToken, java.util.regex.Pattern pattern) {
+    private Map<String, Object> findBestMatchOpenMeteo(List<Map<String, Object>> results,
+            String firstToken, Pattern pattern) {
         Map<String, Object> exactMatch = null;
         Map<String, Object> regexMatch = null;
 
@@ -184,18 +260,11 @@ public class WeatherService {
 
             String fullName = name + ", " + (admin1 != null ? admin1 + ", " : "") + (country != null ? country : "");
 
-            // Check exact name match (case-insensitive) for the first token
-            if (name != null && name.equalsIgnoreCase(firstToken)) {
-                if (exactMatch == null) {
-                    exactMatch = result;
-                }
+            if (name != null && name.equalsIgnoreCase(firstToken) && exactMatch == null) {
+                exactMatch = result;
             }
-
-            // Check regex match against the full name
-            if (pattern.matcher(fullName).find()) {
-                if (regexMatch == null) {
-                    regexMatch = result;
-                }
+            if (pattern.matcher(fullName).find() && regexMatch == null) {
+                regexMatch = result;
             }
         }
 
@@ -220,79 +289,75 @@ public class WeatherService {
         if (tokens.length == 0 || tokens[0].isEmpty()) {
             return List.of();
         }
-        // Build regex pattern from tokens: token1.*token2.*token3
+
         StringBuilder regexPatternBuilder = new StringBuilder();
         for (int i = 0; i < tokens.length; i++) {
             if (i > 0) {
                 regexPatternBuilder.append(".*");
             }
-            regexPatternBuilder.append(java.util.regex.Pattern.quote(tokens[i].toLowerCase()));
+            regexPatternBuilder.append(Pattern.quote(tokens[i].toLowerCase(Locale.ROOT)));
         }
-        java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(regexPatternBuilder.toString(),
-                java.util.regex.Pattern.CASE_INSENSITIVE);
+        Pattern pattern = Pattern.compile(regexPatternBuilder.toString(), Pattern.CASE_INSENSITIVE);
 
-        List<Map<String, Object>> suggestions = new java.util.ArrayList<>();
+        List<Map<String, Object>> suggestions = new ArrayList<>();
 
-        // Try OpenWeather first
-        try {
-            String encodedQuery = java.net.URLEncoder.encode(query, java.nio.charset.StandardCharsets.UTF_8);
-            String geocodeUrl = "https://api.openweathermap.org/geo/1.0/direct?q=" + encodedQuery + "&limit=10&appid="
-                    + openWeatherApiKey;
-            ResponseEntity<List> response = restTemplate.getForEntity(geocodeUrl, List.class);
-            if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
-                List<Map<String, Object>> results = (List<Map<String, Object>>) response.getBody();
+        if (hasOpenWeatherApiKey()) {
+            try {
+                URI geocodeUri = buildQueryUri("https://api.openweathermap.org/geo/1.0/direct",
+                        params("q", query.trim(), "limit", 10, "appid", openWeatherApiKey));
+                ResponseEntity<List> response = restTemplate.getForEntity(geocodeUri, List.class);
+                if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
+                    List<Map<String, Object>> results = (List<Map<String, Object>>) response.getBody();
+                    List<Map<String, Object>> exactMatches = new ArrayList<>();
+                    List<Map<String, Object>> otherMatches = new ArrayList<>();
+                    for (Map<String, Object> res : results) {
+                        String name = (String) res.get("name");
+                        String state = (String) res.get("state");
+                        String countryCode = (String) res.get("country");
+                        String countryName = countryCode;
+                        if (countryCode != null) {
+                            try {
+                                countryName = Locale.of("", countryCode).getDisplayCountry(Locale.US);
+                            } catch (Exception ignored) {
+                                // keep code
+                            }
+                        }
 
-                List<Map<String, Object>> exactMatches = new java.util.ArrayList<>();
-                List<Map<String, Object>> otherMatches = new java.util.ArrayList<>();
-                for (Map<String, Object> res : results) {
-                    String name = (String) res.get("name");
-                    String state = (String) res.get("state");
-                    String countryCode = (String) res.get("country");
-                    String countryName = countryCode;
-                    if (countryCode != null) {
-                        try {
-                            countryName = java.util.Locale.of("", countryCode).getDisplayCountry(java.util.Locale.US);
-                        } catch (Exception e) {
-                            // Ignore
+                        String fullName = name + ", " + (state != null ? state + ", " : "") + countryName;
+                        if (pattern.matcher(fullName).find()) {
+                            Map<String, Object> sug = new HashMap<>();
+                            sug.put("id", "ow-" + res.get("lat") + "-" + res.get("lon"));
+                            sug.put("name", name);
+                            sug.put("admin1", state);
+                            sug.put("country", countryName);
+                            sug.put("latitude", res.get("lat"));
+                            sug.put("longitude", res.get("lon"));
+
+                            if (name != null && name.equalsIgnoreCase(tokens[0])) {
+                                exactMatches.add(sug);
+                            } else {
+                                otherMatches.add(sug);
+                            }
                         }
                     }
-
-                    String fullName = name + ", " + (state != null ? state + ", " : "") + countryName;
-                    if (pattern.matcher(fullName).find()) {
-                        Map<String, Object> sug = new HashMap<>();
-                        sug.put("id", "ow-" + res.get("lat") + "-" + res.get("lon"));
-                        sug.put("name", name);
-                        sug.put("admin1", state);
-                        sug.put("country", countryName);
-                        sug.put("latitude", res.get("lat"));
-                        sug.put("longitude", res.get("lon"));
-
-                        if (name != null && name.equalsIgnoreCase(tokens[0])) {
-                            exactMatches.add(sug);
-                        } else {
-                            otherMatches.add(sug);
-                        }
-                    }
+                    suggestions.addAll(exactMatches);
+                    suggestions.addAll(otherMatches);
                 }
-                suggestions.addAll(exactMatches);
-                suggestions.addAll(otherMatches);
+            } catch (Exception e) {
+                log.warn("OpenWeather search suggestions failed: {}", e.getMessage());
             }
-        } catch (Exception e) {
-            System.err.println("Warning: OpenWeather search suggestions failed: " + e.getMessage());
         }
 
-        // Try Open-Meteo to supplement or fallback
         if (suggestions.size() < 5) {
             try {
-                String encodedQuery = java.net.URLEncoder.encode(query, java.nio.charset.StandardCharsets.UTF_8);
-                String openMeteoGeocodeUrl = "https://geocoding-api.open-meteo.com/v1/search?name=" + encodedQuery
-                        + "&count=20&language=en&format=json";
-                Map<String, Object> response = restTemplate.getForObject(openMeteoGeocodeUrl, Map.class);
+                URI openMeteoGeocodeUri = buildQueryUri("https://geocoding-api.open-meteo.com/v1/search",
+                        params("name", query.trim(), "count", 20, "language", "en", "format", "json"));
+                Map<String, Object> response = restTemplate.getForObject(openMeteoGeocodeUri, Map.class);
                 if (response != null && response.containsKey("results")) {
                     List<Map<String, Object>> results = (List<Map<String, Object>>) response.get("results");
                     if (results != null) {
-                        List<Map<String, Object>> exactMatches = new java.util.ArrayList<>();
-                        List<Map<String, Object>> otherMatches = new java.util.ArrayList<>();
+                        List<Map<String, Object>> exactMatches = new ArrayList<>();
+                        List<Map<String, Object>> otherMatches = new ArrayList<>();
                         for (Map<String, Object> res : results) {
                             String name = (String) res.get("name");
                             String admin1 = (String) res.get("admin1");
@@ -343,32 +408,71 @@ public class WeatherService {
                     }
                 }
             } catch (Exception e) {
-                System.err.println("Warning: Open-Meteo search suggestions failed: " + e.getMessage());
+                log.warn("Open-Meteo search suggestions failed: {}", e.getMessage());
             }
         }
 
-        if (suggestions.size() > 5) {
-            return suggestions.subList(0, 5);
-        }
-        return suggestions;
+        return suggestions.size() > 5 ? suggestions.subList(0, 5) : suggestions;
     }
 
     private int mapOpenWeatherIdToWmoCode(int owId) {
-        if (owId >= 200 && owId < 300)
+        if (owId >= 200 && owId < 300) {
             return 95; // Thunderstorm
-        if (owId >= 300 && owId < 400)
+        }
+        if (owId >= 300 && owId < 400) {
             return 51; // Drizzle
-        if (owId >= 500 && owId < 600)
+        }
+        if (owId >= 500 && owId < 600) {
             return 61; // Rain
-        if (owId >= 600 && owId < 700)
+        }
+        if (owId >= 600 && owId < 700) {
             return 71; // Snow
-        if (owId >= 700 && owId < 800)
+        }
+        if (owId >= 700 && owId < 800) {
             return 45; // Fog
-        if (owId == 800)
+        }
+        if (owId == 800) {
             return 0; // Clear
-        if (owId > 800 && owId <= 804)
-            return 3; // Cloudy
-        return 3;
+        }
+        return 3; // Cloudy
+    }
+
+    private Map<String, Object> fetchMlPredictions(double lat, double lon) {
+        URI predictUri = UriComponentsBuilder
+                .fromHttpUrl(mlServiceUrl + "/api/ml/predict")
+                .queryParam("latitude", lat)
+                .queryParam("longitude", lon)
+                .encode()
+                .build()
+                .toUri();
+        Map<String, Object> mlPredictions = restTemplate.getForObject(predictUri, Map.class);
+        return mlPredictions != null ? mlPredictions : new HashMap<>();
+    }
+
+    private void upsertQueryHistory(String resolvedName, double lat, double lon,
+            Map<String, Object> currentWeather, Map<String, Object> mlPredictions) {
+        // Update the most recent row for this city (case-insensitive) or insert a new one. Any historical
+        // duplicates are collapsed at read time by WeatherQueryRepository.findRecentDistinctCities().
+        WeatherQuery query = repository.findFirstByCityNameIgnoreCaseOrderByQueriedAtDesc(resolvedName)
+                .orElseGet(WeatherQuery::new);
+
+        query.setCityName(resolvedName);
+        query.setLatitude(lat);
+        query.setLongitude(lon);
+        query.setQueriedAt(LocalDateTime.now());
+
+        Double predictedMean = null;
+        if (mlPredictions != null && mlPredictions.containsKey("predictions")) {
+            List<Map<String, Object>> preds = (List<Map<String, Object>>) mlPredictions.get("predictions");
+            if (preds != null && !preds.isEmpty() && preds.get(0).get("ml_pred") instanceof Number n) {
+                predictedMean = n.doubleValue();
+            }
+        }
+        query.setTempPredictedMean(predictedMean);
+        query.setDescription(
+                "Temp: " + currentWeather.get("temperature") + "°C, Wind: " + currentWeather.get("windspeed") + "km/h");
+
+        repository.save(query);
     }
 
     public Map<String, Object> getForecastAndPredictions(String cityName) {
@@ -381,29 +485,39 @@ public class WeatherService {
         String resolvedName;
 
         if (customLat != null && customLon != null) {
+            validateCoordinates(customLat, customLon);
+            if (cityName == null || cityName.trim().isEmpty()) {
+                throw new IllegalArgumentException("City name cannot be empty");
+            }
             lat = customLat;
             lon = customLon;
-            resolvedName = cityName;
+            resolvedName = cityName.trim();
         } else {
-            // 1. Geocode city to get coordinates via OpenWeather
             Map<String, Object> locationData = geocodeCity(cityName);
             lat = ((Number) locationData.get("latitude")).doubleValue();
             lon = ((Number) locationData.get("longitude")).doubleValue();
-            resolvedName = (String) locationData.get("name") + ", " + (String) locationData.get("country");
+            resolvedName = locationData.get("name") + ", " + locationData.get("country");
         }
 
-        // 2. Fetch current weather from OpenWeather
-        String openWeatherUrl = "https://api.openweathermap.org/data/2.5/weather?lat=" + lat + "&lon=" + lon + "&appid="
-                + openWeatherApiKey + "&units=metric";
+        // 2. Fetch current weather from OpenWeather (if key configured), falling back to Open-Meteo
         Map<String, Object> openWeatherData = null;
-        try {
-            openWeatherData = restTemplate.getForObject(openWeatherUrl, Map.class);
-        } catch (Exception e) {
-            System.err.println("Warning: Failed to fetch current weather from OpenWeather: " + e.getMessage());
+        if (hasOpenWeatherApiKey()) {
+            try {
+                URI openWeatherUri = UriComponentsBuilder
+                        .fromHttpUrl("https://api.openweathermap.org/data/2.5/weather")
+                        .queryParam("lat", lat)
+                        .queryParam("lon", lon)
+                        .queryParam("appid", openWeatherApiKey)
+                        .queryParam("units", "metric")
+                        .encode()
+                        .build()
+                        .toUri();
+                openWeatherData = restTemplate.getForObject(openWeatherUri, Map.class);
+            } catch (Exception e) {
+                log.warn("Failed to fetch current weather from OpenWeather: {}", e.getMessage());
+            }
         }
 
-        // Map OpenWeather response to standard current_weather structure for Frontend
-        // compatibility
         Map<String, Object> weatherData = new HashMap<>();
         Map<String, Object> currentWeather = new HashMap<>();
 
@@ -414,27 +528,30 @@ public class WeatherService {
 
             currentWeather.put("temperature", main.get("temp"));
 
-            if (wind != null && wind.containsKey("speed")) {
-                Double windMs = ((Number) wind.get("speed")).doubleValue();
-                currentWeather.put("windspeed", Math.round(windMs * 3.6 * 10.0) / 10.0); // Convert m/s to km/h
+            if (wind != null && wind.get("speed") instanceof Number speed) {
+                currentWeather.put("windspeed", Math.round(speed.doubleValue() * 3.6 * 10.0) / 10.0);
             } else {
                 currentWeather.put("windspeed", 0.0);
             }
 
-            if (weatherList != null && !weatherList.isEmpty()) {
-                Integer owId = ((Number) weatherList.get(0).get("id")).intValue();
-                currentWeather.put("weathercode", mapOpenWeatherIdToWmoCode(owId));
+            if (weatherList != null && !weatherList.isEmpty() && weatherList.get(0).get("id") instanceof Number owId) {
+                currentWeather.put("weathercode", mapOpenWeatherIdToWmoCode(owId.intValue()));
             } else {
                 currentWeather.put("weathercode", 0);
             }
 
             currentWeather.put("time", LocalDateTime.now().toString());
         } else {
-            // Fallback to Open-Meteo Current Weather
             try {
-                String openMeteoUrl = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon
-                        + "&current_weather=true";
-                Map<String, Object> openMeteoData = restTemplate.getForObject(openMeteoUrl, Map.class);
+                URI openMeteoUri = UriComponentsBuilder
+                        .fromHttpUrl("https://api.open-meteo.com/v1/forecast")
+                        .queryParam("latitude", lat)
+                        .queryParam("longitude", lon)
+                        .queryParam("current_weather", true)
+                        .encode()
+                        .build()
+                        .toUri();
+                Map<String, Object> openMeteoData = restTemplate.getForObject(openMeteoUri, Map.class);
                 if (openMeteoData != null && openMeteoData.containsKey("current_weather")) {
                     Map<String, Object> cw = (Map<String, Object>) openMeteoData.get("current_weather");
                     currentWeather.put("temperature", cw.get("temperature"));
@@ -445,8 +562,7 @@ public class WeatherService {
                     throw new RuntimeException("Empty response from Open-Meteo current weather");
                 }
             } catch (Exception e2) {
-                System.err.println(
-                        "Warning: Failed to fetch current weather from Open-Meteo fallback: " + e2.getMessage());
+                log.warn("Failed to fetch current weather from Open-Meteo fallback: {}", e2.getMessage());
                 currentWeather.put("temperature", 0.0);
                 currentWeather.put("windspeed", 0.0);
                 currentWeather.put("weathercode", 0);
@@ -455,83 +571,37 @@ public class WeatherService {
         }
         weatherData.put("current_weather", currentWeather);
 
-        // 3. Train / Make sure ML model is trained for these coordinates in ML service
-        // (still uses Open-Meteo archive)
-        String trainUrl = mlServiceUrl + "/api/ml/train";
-        Map<String, Object> trainRequest = new HashMap<>();
-        trainRequest.put("latitude", lat);
-        trainRequest.put("longitude", lon);
-        try {
-            restTemplate.postForObject(trainUrl, trainRequest, Map.class);
-        } catch (Exception e) {
-            System.err.println("Warning: ML model training failed: " + e.getMessage());
-        }
-
-        // 4. Fetch predictions from ML service
-        String predictUrl = mlServiceUrl + "/api/ml/predict?latitude=" + lat + "&longitude=" + lon;
+        // 3. Fetch predictions from ML service (global model + per-city fine-tuning handled inside /predict)
         Map<String, Object> mlPredictions = new HashMap<>();
         try {
-            mlPredictions = restTemplate.getForObject(predictUrl, Map.class);
+            mlPredictions = fetchMlPredictions(lat, lon);
         } catch (Exception e) {
-            System.err.println("Warning: Failed to fetch predictions: " + e.getMessage());
+            log.warn("Failed to fetch predictions from ML service: {}", e.getMessage());
         }
 
-        // Signal user activity to AI service
+        // 4. Signal user activity to consolidated AI service so background crawlers yield CPU
         try {
-            String[] urls = { aiTemperatureUrl, aiHumidityUrl, aiPrecipitationUrl, aiWindRadiationUrl };
-            for (String url : urls) {
-                if (url != null) {
-                    try {
-                        restTemplate.postForObject(url + "/api/ai/activity", null, Void.class);
-                    } catch (Exception ex) {
-                    }
-                }
-            }
+            restTemplate.postForObject(aiServiceUrl + "/api/ai/activity", null, Void.class);
         } catch (Exception e) {
-            System.err.println("Warning: Failed to signal user activity to AI service: " + e.getMessage());
+            log.debug("Could not signal user activity to AI service: {}", e.getMessage());
         }
 
-        // 5. Save this query log in the database (ensuring uniqueness)
+        // 5. Upsert query history in PostgreSQL without loading full table into memory
         try {
-            List<WeatherQuery> existing = repository.findAllByOrderByQueriedAtDesc();
-            if (existing != null) {
-                for (WeatherQuery q : existing) {
-                    if (q.getCityName() != null && q.getCityName().equalsIgnoreCase(resolvedName)) {
-                        repository.delete(q);
-                    }
-                }
-            }
+            upsertQueryHistory(resolvedName, lat, lon, currentWeather, mlPredictions);
         } catch (Exception e) {
-            System.err.println("Warning: Failed to deduplicate query history: " + e.getMessage());
+            log.warn("Failed to save query history: {}", e.getMessage());
         }
 
-        WeatherQuery query = new WeatherQuery();
-        query.setCityName(resolvedName);
-        query.setLatitude(lat);
-        query.setLongitude(lon);
-        query.setQueriedAt(LocalDateTime.now());
-
-        Double predictedMean = null;
-        if (mlPredictions != null && mlPredictions.containsKey("predictions")) {
-            List<Map<String, Object>> preds = (List<Map<String, Object>>) mlPredictions.get("predictions");
-            if (preds != null && !preds.isEmpty()) {
-                predictedMean = ((Number) preds.get(0).get("ml_pred")).doubleValue();
-            }
-        }
-        query.setTempPredictedMean(predictedMean);
-
-        query.setDescription(
-                "Temp: " + currentWeather.get("temperature") + "°C, Wind: " + currentWeather.get("windspeed") + "km/h");
-
-        repository.save(query);
-
-        // 6. Merge and return results
+        // 6. Merge, cache briefly for subsequent /insights requests, and return
         Map<String, Object> result = new HashMap<>();
         result.put("location", resolvedName);
         result.put("latitude", lat);
         result.put("longitude", lon);
         result.put("weather", weatherData);
         result.put("ml", mlPredictions);
+
+        putForecastCache(lat, lon, result);
         return result;
     }
 
@@ -540,63 +610,105 @@ public class WeatherService {
     }
 
     public byte[] getForecastChart(Double lat, Double lon, String type) {
-        String chartUrl = mlServiceUrl + "/api/ml/chart?latitude=" + lat + "&longitude=" + lon + "&chart_type=" + type;
+        validateCoordinates(lat, lon);
+        String normalizedType = normalizeAndValidateType(type);
+        URI chartUri = UriComponentsBuilder
+                .fromHttpUrl(mlServiceUrl + "/api/ml/chart")
+                .queryParam("latitude", lat)
+                .queryParam("longitude", lon)
+                .queryParam("chart_type", normalizedType)
+                .encode()
+                .build()
+                .toUri();
         try {
-            return restTemplate.getForObject(chartUrl, byte[].class);
+            return restTemplate.getForObject(chartUri, byte[].class);
         } catch (Exception e) {
             throw new RuntimeException("Failed to fetch forecast chart from ML service", e);
         }
     }
 
     public List<WeatherQuery> getQueryHistory() {
-        List<WeatherQuery> all = repository.findAllByOrderByQueriedAtDesc();
-        List<WeatherQuery> unique = new java.util.ArrayList<>();
-        java.util.Set<String> seen = new java.util.HashSet<>();
-        for (WeatherQuery q : all) {
-            String name = q.getCityName();
-            if (name != null) {
-                String key = name.toLowerCase().trim();
-                if (!seen.contains(key)) {
-                    seen.add(key);
-                    unique.add(q);
-                }
-            }
-        }
-        return unique;
+        return repository.findRecentDistinctCities();
     }
 
-    public String getWeatherInsights(String city, Double lat, Double lon, String type,
-            Map<String, Object> forecastData) {
-        String baseAiUrl = aiServiceUrl;
-        if (type != null) {
-            String norm = type.toLowerCase().replace("-", "_").trim();
-            if ("temperature".equals(norm)) {
-                baseAiUrl = aiTemperatureUrl;
-            } else if ("humidity".equals(norm)) {
-                baseAiUrl = aiHumidityUrl;
-            } else if ("precipitation".equals(norm)) {
-                baseAiUrl = aiPrecipitationUrl;
-            } else if ("wind_radiation".equals(norm)) {
-                baseAiUrl = aiWindRadiationUrl;
-            }
+    /**
+     * Resolve forecast payload for /insights without re-running OpenWeather or mutating DB history.
+     * Order: caller-provided payload -> short-TTL in-memory cache -> lightweight ML-only /predict fetch.
+     */
+    private Map<String, Object> resolveForecastForInsights(String city, double lat, double lon,
+            Map<String, Object> providedForecast) {
+        if (providedForecast != null && providedForecast.containsKey("ml")) {
+            Map<String, Object> payload = new HashMap<>(providedForecast);
+            payload.putIfAbsent("location", city);
+            payload.putIfAbsent("latitude", lat);
+            payload.putIfAbsent("longitude", lon);
+            payload.putIfAbsent("weather", Map.of());
+            return payload;
         }
-        String insightsUrl = baseAiUrl + "/api/ai/insights?city=" + city + "&latitude=" + lat + "&longitude=" + lon
-                + "&type=" + type;
+
+        Map<String, Object> cached = getCachedForecast(lat, lon);
+        if (cached != null) {
+            return cached;
+        }
+
+        Map<String, Object> mlPredictions = new HashMap<>();
         try {
-            // Use the dedicated AI RestTemplate (6-min read timeout) so we never
-            // drop a connection while the LLM is generating.
-            ResponseEntity<String> resp = aiRestTemplate.postForEntity(insightsUrl, forecastData, String.class);
-            // 200 OK — fully generated
-            if (resp.getStatusCode() == HttpStatus.OK) {
-                return resp.getBody();
-            }
-            // 202 Accepted — LLM is still generating; pass the status back to the frontend
-            if (resp.getStatusCode() == HttpStatus.ACCEPTED) {
-                return resp.getBody(); // contains {"status":"generating", ...}
+            mlPredictions = fetchMlPredictions(lat, lon);
+        } catch (Exception e) {
+            log.warn("Lightweight ML fetch for insights failed for ({}, {}): {}", lat, lon, e.getMessage());
+        }
+
+        Map<String, Object> lightForecast = new HashMap<>();
+        lightForecast.put("location", city);
+        lightForecast.put("latitude", lat);
+        lightForecast.put("longitude", lon);
+        lightForecast.put("weather", Map.of());
+        lightForecast.put("ml", mlPredictions);
+        if (!mlPredictions.isEmpty()) {
+            // Never cache a failed/empty ML fetch, otherwise insights would be stale-empty for the whole TTL.
+            putForecastCache(lat, lon, lightForecast);
+        }
+        return lightForecast;
+    }
+
+    public ResponseEntity<String> getWeatherInsights(String city, Double lat, Double lon, String type,
+            Map<String, Object> providedForecast) {
+        if (city == null || city.trim().isEmpty()) {
+            throw new IllegalArgumentException("City name cannot be empty");
+        }
+        validateCoordinates(lat, lon);
+        String normalizedType = normalizeAndValidateType(type);
+
+        Map<String, Object> forecastPayload = resolveForecastForInsights(city.trim(), lat, lon, providedForecast);
+
+        URI insightsUri = buildQueryUri(aiServiceUrl + "/api/ai/insights",
+                params("city", city.trim(), "latitude", lat, "longitude", lon, "type", normalizedType));
+        try {
+            ResponseEntity<String> resp = aiRestTemplate.postForEntity(insightsUri, forecastPayload, String.class);
+            if (resp.getStatusCode() == HttpStatus.OK || resp.getStatusCode() == HttpStatus.ACCEPTED) {
+                return resp;
             }
             throw new RuntimeException("Unexpected status from AI service: " + resp.getStatusCode());
         } catch (Exception e) {
             throw new RuntimeException("Failed to fetch weather insights from AI service: " + e.getMessage(), e);
+        }
+    }
+
+    public ResponseEntity<String> getWeatherInsightsStatus(String city, Double lat, Double lon, String type) {
+        if (city == null || city.trim().isEmpty()) {
+            throw new IllegalArgumentException("City name cannot be empty");
+        }
+        validateCoordinates(lat, lon);
+        String normalizedType = normalizeAndValidateType(type);
+
+        URI statusUri = buildQueryUri(aiServiceUrl + "/api/ai/insights/status",
+                params("city", city.trim(), "latitude", lat, "longitude", lon, "type", normalizedType));
+        try {
+            return restTemplate.getForEntity(statusUri, String.class);
+        } catch (HttpClientErrorException.NotFound e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(e.getResponseBodyAsString());
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to poll AI insights status: " + e.getMessage(), e);
         }
     }
 }

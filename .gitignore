@@ -1,16 +1,17 @@
-# Compiled class file
+# Compiled class files
 *.class
 
-# Log file
+# Log files & temporary files
 *.log
+*.tmp
+*.bak
+.temp_applied_*.yaml
 
-# BlueJ files
+# BlueJ / J2ME
 *.ctxt
-
-# Mobile Tools for Java (J2ME)
 .mtj.tmp/
 
-# Package Files #
+# Package files
 *.jar
 *.war
 *.nar
@@ -19,52 +20,64 @@
 *.tar.gz
 *.rar
 
-# virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
+# JVM crash logs
 hs_err_pid*
 replay_pid*
-.gitattributes
-.vscode/
-**/.vscode/
-**/*pycache*
-**/.agents
 
-# Maven build directory
+# Environment & local secrets (never commit real secrets)
+.env
+.env.*
+!.env.example
+
+# Maven build directories
 **/target/
 target/
 
-# Node/Web builds
+# Node / Web builds & local Node toolchain downloads
+frontend/node/
 **/node_modules/
 node_modules/
 **/dist/
 dist/
 
-# Python virtual envs and caches
-**/*venv*
+# Python virtual environments and caches
+**/*venv*/
+venv/
+.venv/
 **/__pycache__/
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+*$py.class
 **/.pytest_cache/
 .pytest_cache/
 **/*pip_cache*/
-
-# IDEs and OS
-.idea/
-*.iml
-.DS_Store
-Thumbs.db
-
-# Project-specific generated outputs
-**/weather_cache/
-**/pretrained/
-**/models/
-**/charts/
-ai-service/training_cities.json
-
-# Pip packages cache
 docker_pip_cache/
 ml-service/pip_cache/*
 !ml-service/pip_cache/.gitkeep
 ai-service/pip_cache/*
 !ai-service/pip_cache/.gitkeep
+
+# IDEs and OS files
+.vscode/
+**/.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+**/.agents/
+
+# SQLite runtime databases
+*.db
+*.db-wal
+*.db-shm
+
+# Project-specific runtime & generated outputs
+models/
+**/models/
+**/charts/
+ai-service/shared_db/
+ai-service/training_cities.json
+ml-service/pretrained/*
+!ml-service/pretrained/.gitkeep
+ml-service/weather_cache/*
+!ml-service/weather_cache/.gitkeep

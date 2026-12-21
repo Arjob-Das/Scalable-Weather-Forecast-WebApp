@@ -6,7 +6,7 @@ metadata:
   labels:
     app: scalable-backend
 spec:
-  replicas: 2 # Scalable!
+  replicas: 2
   selector:
     matchLabels:
       app: scalable-backend
@@ -15,10 +15,6 @@ spec:
       labels:
         app: scalable-backend
     spec:
-      hostAliases:
-        - ip: "5.9.98.184"
-          hostnames:
-            - "api.open-meteo.com"
       containers:
         - name: scalable-weather-app-backend
           image: scalable-weather-app/backend:latest
@@ -40,27 +36,45 @@ spec:
             - name: DB_NAME
               value: weatherdb
             - name: DB_USER
-              value: postgres
+              valueFrom:
+                secretKeyRef:
+                  name: weather-app-secrets
+                  key: POSTGRES_USER
             - name: DB_PASSWORD
-              value: postgres
+              valueFrom:
+                secretKeyRef:
+                  name: weather-app-secrets
+                  key: POSTGRES_PASSWORD
             - name: ML_HOST
               value: scalable-ml-service
             - name: ML_PORT
               value: "8000"
             - name: AI_HOST
-              value: scalable-ai-service-temperature
-            - name: AI_TEMP_HOST
-              value: scalable-ai-service-temperature
-            - name: AI_HUMID_HOST
-              value: scalable-ai-service-humidity
-            - name: AI_PRECIP_HOST
-              value: scalable-ai-service-precipitation
-            - name: AI_WIND_HOST
-              value: scalable-ai-service-wind-radiation
+              value: scalable-ai-service
             - name: AI_PORT
               value: "8010"
             - name: OPENWEATHER_API_KEY
-              value: "YOUR_OPENWEATHER_API_KEY"
+              valueFrom:
+                secretKeyRef:
+                  name: weather-app-secrets
+                  key: OPENWEATHER_API_KEY
+                  optional: true
+            - name: CORS_ALLOWED_ORIGINS
+              value: "http://localhost:*,http://127.0.0.1:*,http://192.168.*:*"
+          readinessProbe:
+            httpGet:
+              path: /api/weather/health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/weather/health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 3
 ---
 apiVersion: v1
 kind: Service
@@ -71,7 +85,7 @@ spec:
   ports:
     - port: 8080
       targetPort: 8080
-      nodePort: 30080 # Exposes backend to host machine or other cluster nodes
+      nodePort: 30080
   selector:
     app: scalable-backend
   type: NodePort
@@ -89,16 +103,15 @@ spec:
   minReplicas: 2
   maxReplicas: 10
   metrics:
-  - type: Resource
-    resource:
-      name: cpu
-      target:
-        type: Utilization
-        averageUtilization: 70
-  - type: Resource
-    resource:
-      name: memory
-      target:
-        type: Utilization
-        averageUtilization: 80
-
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80

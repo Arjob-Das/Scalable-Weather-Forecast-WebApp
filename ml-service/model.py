@@ -27,16 +27,16 @@ train_local.py is run LOCALLY (with CUDA) before the Docker image is built.
 """
 
 import copy
-import hashlib
-import os
-import json
 import datetime
+from email.utils import parsedate_to_datetime
+import json
+import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import gzip
-import io
+
 import requests
 import pandas as pd
 import numpy as np
@@ -82,12 +82,46 @@ if os.path.exists(os.path.join(_BASE, "..", "models", "ml-service")):
 else:
     MODEL_DIR = os.path.join(_BASE, "models")
 PRETRAINED_DIR = os.path.join(_BASE, "pretrained")
+PRETRAINED_BAKED_DIR = os.path.join(_BASE, "pretrained_baked")
 FINETUNED_DIR = os.path.join(MODEL_DIR, "finetuned")
 
 MODEL_PATH = os.path.join(PRETRAINED_DIR, "global_weather_model.pth")
 SCALER_PATH = os.path.join(PRETRAINED_DIR, "scaler_params.json")
 CONFIG_PATH = os.path.join(PRETRAINED_DIR, "model_config.json")
 CITIES_INDEX_PATH = os.path.join(PRETRAINED_DIR, "training_cities.json")
+
+ALLOWED_CHART_TYPES = frozenset(
+    {"temperature", "humidity", "precipitation", "wind_radiation"}
+)
+
+
+def resolve_pretrained_file(filename: str) -> str:
+    """Return path in writable pretrained/ if present, else fall back to pretrained_baked/."""
+    primary = os.path.join(PRETRAINED_DIR, filename)
+    if os.path.exists(primary):
+        return primary
+    baked = os.path.join(PRETRAINED_BAKED_DIR, filename)
+    if os.path.exists(baked):
+        return baked
+    return primary
+
+
+def _utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _atomic_to_csv(df: pd.DataFrame, target_path: str) -> None:
+    target_dir = os.path.dirname(target_path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp", prefix="weather_")
+    os.close(fd)
+    try:
+        df.to_csv(tmp_path, index=False)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 os.makedirs(MODEL_DIR, exist_ok=True)
 os.makedirs(FINETUNED_DIR, exist_ok=True)
@@ -107,8 +141,7 @@ KNOWN_CITY_RADIUS = 0.15
 def get_dynamic_model_config():
     hidden_dim = 128
     num_layers = 3
-    
-    import torch
+
     if torch.cuda.is_available():
         try:
             free_mem, total_mem = torch.cuda.mem_get_info(0)
@@ -214,27 +247,30 @@ def load_pretrained_model() -> None:
     global SCALER, GLOBAL_MODEL, MODEL_CONFIG, _TRAINING_COORDS
 
     # 1. Scaler params
-    if os.path.exists(SCALER_PATH):
-        with open(SCALER_PATH, "r") as f:
+    scaler_path = resolve_pretrained_file("scaler_params.json")
+    if os.path.exists(scaler_path):
+        with open(scaler_path, "r", encoding="utf-8") as f:
             SCALER = json.load(f)
         print("Successfully loaded scaler parameters:", SCALER)
     else:
-        print(f"Warning: scaler parameters not found at {SCALER_PATH}")
+        print(f"Warning: scaler parameters not found at {scaler_path}")
 
     # 2. Arch config (written by train_local.py)
-    if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, "r") as f:
+    config_path = resolve_pretrained_file("model_config.json")
+    if os.path.exists(config_path):
+        with open(config_path, "r", encoding="utf-8") as f:
             MODEL_CONFIG = json.load(f)
         print(f"Model config loaded: {MODEL_CONFIG}")
     else:
         MODEL_CONFIG = dict(_DEFAULT_CONFIG)
         print(
-            f"Warning: model_config.json not found at {CONFIG_PATH}. "
+            f"Warning: model_config.json not found at {config_path}. "
             f"Using defaults: {MODEL_CONFIG}"
         )
 
     # 3. Model weights
-    if os.path.exists(MODEL_PATH):
+    model_path = resolve_pretrained_file("global_weather_model.pth")
+    if os.path.exists(model_path):
         try:
             GLOBAL_MODEL = WeatherLSTM(
                 input_dim=MODEL_CONFIG["input_dim"],
@@ -245,7 +281,7 @@ def load_pretrained_model() -> None:
                 dropout=MODEL_CONFIG["dropout"],
             )
             GLOBAL_MODEL.load_state_dict(
-                torch.load(MODEL_PATH, map_location="cpu", weights_only=True)
+                torch.load(model_path, map_location="cpu", weights_only=True)
             )
             GLOBAL_MODEL.eval()
             print(
@@ -257,11 +293,12 @@ def load_pretrained_model() -> None:
             print(f"Error loading PyTorch LSTM weights: {e}")
             GLOBAL_MODEL = None
     else:
-        print(f"Warning: PyTorch model weights not found at {MODEL_PATH}")
+        print(f"Warning: PyTorch model weights not found at {model_path}")
 
     # 4. Training cities index (lat/lon pairs used during initial training)
-    if os.path.exists(CITIES_INDEX_PATH):
-        with open(CITIES_INDEX_PATH, "r") as f:
+    cities_index_path = resolve_pretrained_file("training_cities.json")
+    if os.path.exists(cities_index_path):
+        with open(cities_index_path, "r", encoding="utf-8") as f:
             _TRAINING_COORDS = json.load(f)
         print(f"Training cities index loaded: {len(_TRAINING_COORDS)} cities")
     else:
@@ -442,46 +479,55 @@ def _is_known_city(lat: float, lon: float) -> bool:
 
 
 def _is_cache_fresh(lat: float, lon: float) -> bool:
-    """Return True if the per-city fine-tuned weights are within CACHE_TTL_DAYS."""
+    """Return True if the per-city fine-tuned weights exist and are within CACHE_TTL_DAYS."""
     meta_path = _finetuned_meta_path(lat, lon)
     pt_path = _finetuned_path(lat, lon)
-    pt_legacy = _finetuned_path_legacy(lat, lon)
-    if not os.path.exists(meta_path):
-        return False
-    if not os.path.exists(pt_path) and not os.path.exists(pt_legacy):
+    if not os.path.exists(meta_path) or not os.path.exists(pt_path):
         return False
     try:
-        with open(meta_path) as f:
+        with open(meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
         # Prefer updated_at over created_at for freshness check
         ts_str = meta.get("updated_at") or meta.get("created_at")
+        if not ts_str:
+            return False
         created = datetime.datetime.fromisoformat(ts_str)
-        age = (datetime.datetime.utcnow() - created).days
-        return age < CACHE_TTL_DAYS
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=datetime.timezone.utc)
+        age_seconds = (_utcnow() - created).total_seconds()
+        return 0 <= age_seconds < CACHE_TTL_DAYS * 86400
     except Exception:
         return False
 
 
 def _save_finetuned_cache(model: "WeatherLSTM", lat: float, lon: float) -> None:
-    """Persist fine-tuned weights (float16 precision) + metadata to disk."""
+    """Persist fine-tuned weights (float16 precision) + metadata atomically to disk."""
+    os.makedirs(FINETUNED_DIR, exist_ok=True)
     pt_path = _finetuned_path(lat, lon)
-    
-    # Save model weights in float16 precision to reduce file size from 55MB to ~27MB
+
+    # Save model weights in float16 precision to halve checkpoint disk size
     state_dict = model.state_dict()
-    half_state_dict = {k: v.half() for k, v in state_dict.items()}
-    torch.save(half_state_dict, pt_path)
-    
-    now_str = datetime.datetime.utcnow().isoformat()
+    half_state_dict = {k: v.detach().cpu().half() for k, v in state_dict.items()}
+    fd_pt, tmp_pt = tempfile.mkstemp(dir=FINETUNED_DIR, suffix=".tmp", prefix="ft_")
+    os.close(fd_pt)
+    try:
+        torch.save(half_state_dict, tmp_pt)
+        os.replace(tmp_pt, pt_path)
+    except Exception:
+        if os.path.exists(tmp_pt):
+            os.remove(tmp_pt)
+        raise
+
+    now_str = _utcnow().isoformat()
     meta_path = _finetuned_meta_path(lat, lon)
-    # Read existing meta to preserve created_at
     existing_meta = {}
     if os.path.exists(meta_path):
         try:
-            with open(meta_path) as f:
+            with open(meta_path, "r", encoding="utf-8") as f:
                 existing_meta = json.load(f)
         except Exception:
             pass
-    
+
     meta = {
         "lat": lat,
         "lon": lon,
@@ -489,10 +535,17 @@ def _save_finetuned_cache(model: "WeatherLSTM", lat: float, lon: float) -> None:
         "updated_at": now_str,
         "ttl_days": CACHE_TTL_DAYS,
     }
-    with open(meta_path, "w") as f:
-        json.dump(meta, f, indent=2)
-    
-    # Clean up legacy compressed file (.pth.gz) if it exists
+    fd_meta, tmp_meta = tempfile.mkstemp(dir=FINETUNED_DIR, suffix=".tmp", prefix="ft_meta_")
+    try:
+        with os.fdopen(fd_meta, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        os.replace(tmp_meta, meta_path)
+    except Exception:
+        if os.path.exists(tmp_meta):
+            os.remove(tmp_meta)
+        raise
+
+    # Clean up any legacy compressed file (.pth.gz) if it exists
     gz_path = os.path.join(FINETUNED_DIR, f"finetuned_{_coord_key(lat, lon)}.pth.gz")
     if os.path.exists(gz_path):
         try:
@@ -500,8 +553,8 @@ def _save_finetuned_cache(model: "WeatherLSTM", lat: float, lon: float) -> None:
             print(f"[cache] Removed legacy gzip compressed file: {gz_path}")
         except OSError:
             pass
-    
-    print(f"Fine-tuned weights cached (float16): {pt_path}")
+
+    print(f"Fine-tuned weights cached (float16, atomic): {pt_path}")
 
 
 def _load_finetuned_cache(lat: float, lon: float) -> "WeatherLSTM | None":
@@ -550,12 +603,12 @@ def fine_tune_on_recent_data(
     The global model weights are NEVER mutated.
 
     Args:
-        arr_scaled  : float32 ndarray [N, 3] of normalised weather features
+        arr_scaled  : float32 ndarray [N, 17] of normalised weather + calendar features
         seq_len     : input window (must match training config)
         pred_len    : forecast horizon (must match training config)
         epochs      : light fine-tuning passes (10 by default)
         lr          : learning rate
-        background  : lower thread priority / thread count if background task
+        background  : lower thread priority / yield CPU if background task
 
     Returns:
         A fine-tuned WeatherLSTM in eval() mode.
@@ -566,22 +619,25 @@ def fine_tune_on_recent_data(
     ft_model = copy.deepcopy(GLOBAL_MODEL).to(DEVICE)
     ft_model.train()
 
+    input_dim = arr_scaled.shape[1]
+    output_dim = MODEL_CONFIG.get("output_dim", 12)
+
     # Build sliding-window samples from the recent array
     xs, ys = [], []
     for i in range(len(arr_scaled) - seq_len - pred_len + 1):
         xs.append(arr_scaled[i: i + seq_len])
-        ys.append(arr_scaled[i + seq_len: i + seq_len + pred_len, :12])
+        ys.append(arr_scaled[i + seq_len: i + seq_len + pred_len, :output_dim])
 
     if not xs:
         # Fewer than seq_len+pred_len rows — use a padded single sample
         print("[fine-tune] Insufficient rows; using padded single-sample mode.")
         x_np = arr_scaled[-seq_len:] if len(arr_scaled) >= seq_len else arr_scaled
         if len(x_np) < seq_len:
-            pad = np.zeros((seq_len - len(x_np), 17), dtype=np.float32)
+            pad = np.zeros((seq_len - len(x_np), input_dim), dtype=np.float32)
             x_np = np.vstack([pad, x_np])
-        y_np = arr_scaled[-pred_len:, :12] if len(arr_scaled) >= pred_len else arr_scaled[:, :12]
+        y_np = arr_scaled[-pred_len:, :output_dim] if len(arr_scaled) >= pred_len else arr_scaled[:, :output_dim]
         if len(y_np) < pred_len:
-            pad = np.zeros((pred_len - len(y_np), 12), dtype=np.float32)
+            pad = np.zeros((pred_len - len(y_np), output_dim), dtype=np.float32)
             y_np = np.vstack([y_np, pad])
         xs, ys = [x_np], [y_np]
 
@@ -698,6 +754,9 @@ def trigger_new_city_retrain(lat: float, lon: float) -> None:
     Returns immediately so the current request can still be served using
     the existing global model.
     """
+    if os.environ.get("ML_SERVICE_ROLE", "active") == "background":
+        print("[retrain] Skipping new-city retraining on read-only background pod.")
+        return
     if _retrain_lock.locked():
         print("[retrain] Retraining already in progress — skipping duplicate trigger.")
         return
@@ -733,14 +792,32 @@ def train_model(lat: float, lon: float):
 # ------------------------------------------------------------------ #
 
 
+def _parse_retry_after(header_value: str | None, max_wait: float = 60.0) -> float | None:
+    if not header_value:
+        return None
+    try:
+        return max(1.0, min(float(header_value), max_wait))
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(header_value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            delta = (dt - _utcnow()).total_seconds()
+            return max(1.0, min(delta, max_wait))
+        except Exception:
+            return None
+
+
 def get_with_rate_limit(url: str, params: dict, timeout: float = 15) -> requests.Response:
     max_retries = 3
-    backoff = 2.0
+    base_backoff = 2.0
+    max_wait = 60.0
     for attempt in range(max_retries):
         response = requests.get(url, params=params, timeout=timeout)
         if response.status_code == 429:
-            sleep_time = backoff ** attempt + 2.0
-            print(f"[RATE_LIMIT] 429 Error from API. Retrying in {sleep_time:.1f} seconds...")
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"), max_wait=max_wait)
+            sleep_time = retry_after if retry_after is not None else min(max_wait, base_backoff * (2 ** attempt))
+            print(f"[RATE_LIMIT] 429 Error from API. Retrying in {sleep_time:.1f}s (attempt {attempt + 1}/{max_retries})...")
             time.sleep(sleep_time)
             continue
         return response
@@ -801,7 +878,7 @@ def scrape_last_30_days_daily_data(lat: float, lon: float):
             if not df_cache.empty:
                 print(f"[fallback cache success] Retrieved data from cached CSV for ({lat}, {lon})")
                 df_cache = df_cache.tail(90).reset_index(drop=True)
-                df_cache.to_csv(hist_path, index=False)
+                _atomic_to_csv(df_cache, hist_path)
                 return df_cache
             else:
                 raise e2
@@ -826,8 +903,8 @@ def scrape_last_30_days_daily_data(lat: float, lon: float):
     df = df.ffill().bfill().dropna()
     df = df.tail(90)  # Take exact last 90 days
 
-    # Save the daily history for plotting
-    df.to_csv(hist_path, index=False)
+    # Save the daily history for plotting (atomic write)
+    _atomic_to_csv(df, hist_path)
     return df
 
 
@@ -933,34 +1010,39 @@ def trigger_ai_insights(lat: float, lon: float, df_forecast=None):
     # Find closest city name
     city_name = "Unknown City"
     if _TRAINING_COORDS:
-        min_dist = float('inf')
+        min_dist = float("inf")
         for c in _TRAINING_COORDS:
             if "lat" in c and "lon" in c:
-                dist = np.sqrt((c["lat"] - lat)**2 + (c["lon"] - lon)**2)
+                dist = np.sqrt((c["lat"] - lat) ** 2 + (c["lon"] - lon) ** 2)
                 if dist < min_dist:
                     min_dist = dist
                     city_name = c.get("name", "Unknown City")
-                    
+
     role = os.environ.get("ML_SERVICE_ROLE", "active")
     priority = "high" if role == "active" else "low"
-    
-    print(f"[trigger-ai] Forecasting finished for {city_name} ({lat}, {lon}). Triggering AI background and normal services with priority={priority}...")
-    
-    # 4 insight types (temperature, humidity, precipitation, wind_radiation)
-    types = ["temperature", "humidity", "precipitation", "wind-radiation"]
-    
+
+    ai_host = os.environ.get("AI_HOST", "scalable-ai-service")
+    ai_bg_host = os.environ.get("AI_BG_HOST", "scalable-ai-service-background")
+    ai_port = os.environ.get("AI_PORT", "8010")
+    target_host = ai_host if priority == "high" else ai_bg_host
+    target_url = f"http://{target_host}:{ai_port}/api/ai/trigger"
+
+    print(
+        f"[trigger-ai] Forecasting finished for {city_name} ({lat}, {lon}). "
+        f"Triggering {target_host}:{ai_port} with priority={priority}..."
+    )
+
+    insight_types = ["temperature", "humidity", "precipitation", "wind_radiation"]
+
     def get_forecast_signature(type_name: str, df) -> str:
-        if df is None:
-            return ""
-        import pandas as pd
-        if not isinstance(df, pd.DataFrame):
+        if df is None or not isinstance(df, pd.DataFrame):
             return ""
         normalized_type = type_name.replace("-", "_").lower().strip()
         keys_map = {
             "temperature": "ml_pred",
             "humidity": "ml_pred_humidity",
             "precipitation": "ml_pred_precipitation",
-            "wind_radiation": "ml_pred_wind_speed"
+            "wind_radiation": "ml_pred_wind_speed",
         }
         col = keys_map.get(normalized_type, "ml_pred")
         if col not in df.columns:
@@ -974,44 +1056,39 @@ def trigger_ai_insights(lat: float, lon: float, df_forecast=None):
                     pass
         return ",".join(vals)
 
-    # Run in a background thread to make it completely non-blocking
+    # Run in a background thread so inference response is never blocked
     def run_triggers():
-        for t in types:
+        for insight_type in insight_types:
             sig = ""
             try:
-                sig = get_forecast_signature(t, df_forecast)
+                sig = get_forecast_signature(insight_type, df_forecast)
             except Exception as e:
-                print(f"[trigger-ai] Failed to calculate signature for {t}: {e}")
+                print(f"[trigger-ai] Failed to calculate signature for {insight_type}: {e}")
 
-            # Trigger background pods
-            bg_url = f"http://scalable-ai-service-background-{t}:8010/api/ai/trigger"
             try:
-                resp = requests.post(bg_url, json={
-                    "city": city_name,
-                    "latitude": lat,
-                    "longitude": lon,
-                    "priority": priority,
-                    "forecast_signature": sig
-                }, timeout=3.0)
-                print(f"[trigger-ai] Triggered bg {t} service: HTTP {resp.status_code}")
+                resp = requests.post(
+                    target_url,
+                    json={
+                        "city": city_name,
+                        "latitude": lat,
+                        "longitude": lon,
+                        "priority": priority,
+                        "insight_type": insight_type,
+                        "forecast_signature": sig,
+                    },
+                    timeout=3.0,
+                )
+                print(
+                    f"[trigger-ai] Triggered {target_host} ({insight_type}): HTTP {resp.status_code}"
+                )
             except Exception as ex:
-                print(f"[trigger-ai] Failed to trigger bg {t} service at {bg_url}: {ex}")
-                
-            # Trigger normal user-facing pods
-            normal_url = f"http://scalable-ai-service-{t}:8010/api/ai/trigger"
-            try:
-                resp = requests.post(normal_url, json={
-                    "city": city_name,
-                    "latitude": lat,
-                    "longitude": lon,
-                    "priority": priority,
-                    "forecast_signature": sig
-                }, timeout=3.0)
-                print(f"[trigger-ai] Triggered normal {t} service: HTTP {resp.status_code}")
-            except Exception as ex:
-                print(f"[trigger-ai] Failed to trigger normal {t} service at {normal_url}: {ex}")
+                print(
+                    f"[trigger-ai] Failed to trigger {target_host} ({insight_type}) at {target_url}: {ex}"
+                )
 
-    t = threading.Thread(target=run_triggers, daemon=True, name=f"trigger-ai-{_coord_key(lat, lon)}")
+    t = threading.Thread(
+        target=run_triggers, daemon=True, name=f"trigger-ai-{_coord_key(lat, lon)}"
+    )
     t.start()
 
 
@@ -1080,15 +1157,15 @@ def make_predictions(lat: float, lon: float, background: bool = False, force_ref
         )
 
     # ---- 3. Scale data ------------------------------------------
-    arr = _scale_df(df_hist)  # [30, 17]
+    arr = _scale_df(df_hist)  # [N, 17]
 
     # ---- 4. Get fine-tuned model (cache or fresh fine-tune) -----
     ft_model = None if force_refresh else _load_finetuned_cache(lat, lon)
 
     if ft_model is None:
         with fine_tune_lock:
-            # Double check inside the lock
-            ft_model = _load_finetuned_cache(lat, lon)
+            # Double check inside the lock (respecting force_refresh)
+            ft_model = None if force_refresh else _load_finetuned_cache(lat, lon)
             if ft_model is None:
                 print(
                     f"[cache MISS] Fine-tuning global model on last {len(df_hist)} days "
@@ -1170,12 +1247,12 @@ def make_predictions(lat: float, lon: float, background: bool = False, force_ref
     df_forecast["ml_pred_soil_temp"] = pred_soil_temp[: len(df_forecast)]
     df_forecast["ml_pred_soil_moisture"] = pred_soil_moisture[: len(df_forecast)]
 
-    # Save the prediction result for plotting
-    df_forecast.to_csv(pred_path, index=False)
-    
-    # Trigger AI background pods
+    # Save the prediction result atomically for plotting and subsequent cache hits
+    _atomic_to_csv(df_forecast, pred_path)
+
+    # Trigger AI service cache refresh
     trigger_ai_insights(lat, lon, df_forecast)
-    
+
     return df_forecast
 
 
@@ -1191,18 +1268,14 @@ def generate_forecast_chart(lat: float, lon: float, save_path: str, chart_type: 
     """
     Generates a specific weather forecast plot (temperature, humidity, precipitation, or wind_radiation).
     """
-    with plot_lock:
-        # Check if cache files are fresh (less than 24 hours old)
-        def is_file_fresh(path: str) -> bool:
-            if not os.path.exists(path):
-                return False
-            mtime = os.path.getmtime(path)
-            age = time.time() - mtime
-            return age < 86400  # 24 hours in seconds
+    chart_type = chart_type.replace("-", "_").lower().strip()
+    if chart_type not in ALLOWED_CHART_TYPES:
+        raise ValueError(f"Unsupported chart_type '{chart_type}'. Expected one of {sorted(ALLOWED_CHART_TYPES)}")
 
+    with plot_lock:
         # Load prediction data
         pred_path = get_data_path(lat, lon) + ".pred"
-        if is_file_fresh(pred_path):
+        if is_file_fresh(pred_path, max_age_seconds=86400):
             df_pred = pd.read_csv(pred_path)
             df_pred["date"] = pd.to_datetime(df_pred["date"])
         else:
@@ -1210,7 +1283,7 @@ def generate_forecast_chart(lat: float, lon: float, save_path: str, chart_type: 
 
         # Load history data (last 14 days)
         hist_path = get_data_path(lat, lon) + ".hist"
-        if is_file_fresh(hist_path):
+        if is_file_fresh(hist_path, max_age_seconds=86400):
             df_hist = pd.read_csv(hist_path)
             df_hist["date"] = pd.to_datetime(df_hist["date"])
         else:

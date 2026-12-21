@@ -1,23 +1,48 @@
-from transformers import pipeline, AutoModelForCausalLM, AutoTokenizer
-import torch
-from typing import Dict, Any, List
-from pydantic import BaseModel
-from fastapi.responses import JSONResponse
-from fastapi import FastAPI, Query, HTTPException, BackgroundTasks
-import requests
-import time
-import threading
+from contextlib import asynccontextmanager, closing
 import datetime
 import json
-import sqlite3
 import os
+import random
+import re
+import sqlite3
 import sys
 import tempfile
-# Configure Hugging Face home directory to point to our baked-in cache folder
-os.environ["HF_HOME"] = "/app/cache"
+import threading
+import time
+from typing import Any, Dict, List
+
+import requests
+import torch
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
+
+# Configure Hugging Face home directory (respects explicit override if set)
+os.environ.setdefault("HF_HOME", "/app/cache")
+
 # Prevent UTF-8 printing crash on Windows
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
+
+ALLOWED_INSIGHT_TYPES = frozenset(
+    {"temperature", "humidity", "precipitation", "wind_radiation"}
+)
+
+
+def _utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def normalize_insight_type(raw_type: str) -> str:
+    normalized = (raw_type or "").replace("-", "_").lower().strip()
+    if normalized not in ALLOWED_INSIGHT_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid insight type '{raw_type}'. Allowed values: {sorted(ALLOWED_INSIGHT_TYPES)}",
+        )
+    return normalized
+
 
 # Determine optimal thread count from environment (set by K8s manifest).
 # Benchmark results (Qwen2.5-0.5B bfloat16):
@@ -25,15 +50,13 @@ if hasattr(sys.stdout, "reconfigure"):
 #   2 threads: 228s, 0.67 tok/s, 100% JSON valid (OPTIMAL)
 #   3 threads: 288s, 0.53 tok/s, 100% JSON valid
 #   4 threads: 318s, 0.51 tok/s, 50% JSON valid (WORST)
-_is_background = os.environ.get(
+RUN_BACKGROUND_CRAWLER = os.environ.get(
     "RUN_BACKGROUND_CRAWLER", "false").lower() == "true"
-_default_threads = 1 if _is_background else 2
+_default_threads = 1 if RUN_BACKGROUND_CRAWLER else 2
 _torch_threads = int(os.environ.get("TORCH_THREADS", str(_default_threads)))
 torch.set_num_threads(_torch_threads)
 print(
-    f"[config] PyTorch threads={_torch_threads} (background={_is_background})")
-
-app = FastAPI(title="Scalable Weather App - AI Insights Service")
+    f"[config] PyTorch threads={_torch_threads} (background={RUN_BACKGROUND_CRAWLER})")
 
 # Lock to serialize LLM execution and prevent CPU thrashing
 llm_lock = threading.Lock()
@@ -82,35 +105,32 @@ def init_db():
     os.makedirs(os.path.join(DB_DIR, "finetuned"), exist_ok=True)
     for attempt in range(10):
         try:
-            conn = get_db_connection()
-            c = conn.cursor()
-            c.execute("""
-                CREATE TABLE IF NOT EXISTS insights_cache (
-                    key TEXT PRIMARY KEY,
-                    response TEXT,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            c.execute("""
-                CREATE TABLE IF NOT EXISTS system_metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT
-                )
-            """)
-            # Tracks when ML predictions were last fetched per city so the background
-            # crawler avoids redundant ML predict calls within the 24-hour TTL window.
-            # This table is persisted on the shared hostPath volume and survives pod
-            # restarts. It is wiped automatically on a full rebuild.
-            c.execute("""
-                CREATE TABLE IF NOT EXISTS city_training_state (
-                    city_key  TEXT PRIMARY KEY,
-                    lat       REAL,
-                    lon       REAL,
-                    fetched_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            conn.commit()
-            conn.close()
+            with closing(get_db_connection()) as conn:
+                c = conn.cursor()
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS insights_cache (
+                        key TEXT PRIMARY KEY,
+                        response TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS system_metadata (
+                        key TEXT PRIMARY KEY,
+                        value TEXT
+                    )
+                """)
+                # Tracks when ML predictions were last fetched per city so the background
+                # crawler avoids redundant ML predict calls within the 24-hour TTL window.
+                c.execute("""
+                    CREATE TABLE IF NOT EXISTS city_training_state (
+                        city_key  TEXT PRIMARY KEY,
+                        lat       REAL,
+                        lon       REAL,
+                        fetched_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                conn.commit()
             return
         except sqlite3.OperationalError as e:
             if "locked" in str(e) and attempt < 9:
@@ -134,14 +154,13 @@ def record_city_ml_fetched(lat: float, lon: float):
     """Record that ML predictions were successfully fetched for this city now."""
     key = _city_key(lat, lon)
     try:
-        conn = get_db_connection()
-        now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        conn.execute(
-            "INSERT OR REPLACE INTO city_training_state (city_key, lat, lon, fetched_at) VALUES (?, ?, ?, ?)",
-            (key, lat, lon, now_str)
-        )
-        conn.commit()
-        conn.close()
+        with closing(get_db_connection()) as conn:
+            now_str = _utcnow().strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                "INSERT OR REPLACE INTO city_training_state (city_key, lat, lon, fetched_at) VALUES (?, ?, ?, ?)",
+                (key, lat, lon, now_str)
+            )
+            conn.commit()
     except Exception as e:
         print(
             f"[city_state] Failed to record ML fetch for ({lat}, {lon}): {e}")
@@ -151,17 +170,15 @@ def is_city_ml_fetched_recently(lat: float, lon: float, ttl_hours: float = 24.0)
     """Return True if ML predictions were fetched for this city within ttl_hours."""
     key = _city_key(lat, lon)
     try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute(
-            "SELECT fetched_at FROM city_training_state WHERE city_key = ?", (key,))
-        row = c.fetchone()
-        conn.close()
+        with closing(get_db_connection()) as conn:
+            c = conn.cursor()
+            c.execute(
+                "SELECT fetched_at FROM city_training_state WHERE city_key = ?", (key,))
+            row = c.fetchone()
         if row:
             fetched_at = datetime.datetime.strptime(
                 row[0].split(".")[0], "%Y-%m-%d %H:%M:%S")
-            age_seconds = (datetime.datetime.utcnow() -
-                           fetched_at).total_seconds()
+            age_seconds = (_utcnow() - fetched_at).total_seconds()
             return age_seconds < ttl_hours * 3600
     except Exception as e:
         print(
@@ -171,34 +188,32 @@ def is_city_ml_fetched_recently(lat: float, lon: float, ttl_hours: float = 24.0)
 
 class ForecastData(BaseModel):
     location: str
-    latitude: float
-    longitude: float
+    latitude: float = Field(..., ge=-90.0, le=90.0)
+    longitude: float = Field(..., ge=-180.0, le=180.0)
     weather: Dict[str, Any] = {}
     ml: Dict[str, Any] | List[Dict[str, Any]] = {}
 
 
 def update_last_activity():
     try:
-        conn = get_db_connection()
-        conn.execute("BEGIN IMMEDIATE;")
-        c = conn.cursor()
-        now_str = str(time.time())
-        c.execute(
-            "INSERT OR REPLACE INTO system_metadata (key, value) VALUES ('last_activity_time', ?)", (now_str,))
-        conn.commit()
-        conn.close()
+        with closing(get_db_connection()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            c = conn.cursor()
+            now_str = str(time.time())
+            c.execute(
+                "INSERT OR REPLACE INTO system_metadata (key, value) VALUES ('last_activity_time', ?)", (now_str,))
+            conn.commit()
     except Exception as e:
         print(f"Error updating last activity: {e}")
 
 
 def get_last_activity() -> float:
     try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute(
-            "SELECT value FROM system_metadata WHERE key = 'last_activity_time'")
-        row = c.fetchone()
-        conn.close()
+        with closing(get_db_connection()) as conn:
+            c = conn.cursor()
+            c.execute(
+                "SELECT value FROM system_metadata WHERE key = 'last_activity_time'")
+            row = c.fetchone()
         if row:
             return float(row[0])
     except Exception:
@@ -208,11 +223,10 @@ def get_last_activity() -> float:
 
 def get_insight_db_status(key: str) -> str | None:
     try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("SELECT response FROM insights_cache WHERE key = ?", (key,))
-        row = c.fetchone()
-        conn.close()
+        with closing(get_db_connection()) as conn:
+            c = conn.cursor()
+            c.execute("SELECT response FROM insights_cache WHERE key = ?", (key,))
+            row = c.fetchone()
         if row:
             data = json.loads(row[0])
             return data.get("status") or "completed"
@@ -249,18 +263,30 @@ def _ai_finetuned_path_from_key(key: str) -> str | None:
         lat = parts[0]
         lon = parts[1]
         insight_type = "_".join(parts[2:])
-        return os.path.join(DB_DIR, "finetuned", f"insights_{lat}_{lon}_{insight_type}.json")
+        if insight_type not in ALLOWED_INSIGHT_TYPES:
+            return None
+        try:
+            float(lat)
+            float(lon)
+        except ValueError:
+            return None
+        base_dir = os.path.abspath(os.path.join(DB_DIR, "finetuned"))
+        candidate = os.path.abspath(
+            os.path.join(base_dir, f"insights_{lat}_{lon}_{insight_type}.json")
+        )
+        if os.path.commonpath([base_dir, candidate]) != base_dir:
+            return None
+        return candidate
     return None
 
 
 def get_cache(key: str) -> Dict[str, Any] | None:
     try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute(
-            "SELECT response, created_at FROM insights_cache WHERE key = ?", (key,))
-        row = c.fetchone()
-        conn.close()
+        with closing(get_db_connection()) as conn:
+            c = conn.cursor()
+            c.execute(
+                "SELECT response, created_at FROM insights_cache WHERE key = ?", (key,))
+            row = c.fetchone()
         if row:
             response_str, created_at_str = row
             data = json.loads(response_str)
@@ -271,14 +297,13 @@ def get_cache(key: str) -> Dict[str, Any] | None:
                     created_at = datetime.datetime.strptime(
                         created_at_str.split(".")[0], "%Y-%m-%d %H:%M:%S")
                 except Exception:
-                    created_at = datetime.datetime.utcnow()
-                now = datetime.datetime.utcnow()
+                    created_at = _utcnow()
+                now = _utcnow()
                 if (now - created_at).total_seconds() > 600:
                     return None  # Stale generating placeholder, treat as cache miss
                 return data
 
-            # No 24-hour expiration check here anymore!
-            # The callers check if the forecast_signature matches.
+            # Callers check if forecast_signature matches.
             data["cached"] = True
             data["generated_at"] = created_at_str
             return data
@@ -292,18 +317,17 @@ def get_cache(key: str) -> Dict[str, Any] | None:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
 
-            generated_at_str = data.get("generated_at") or datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+            generated_at_str = data.get("generated_at") or _utcnow().strftime("%Y-%m-%d %H:%M:%S")
             print(f"[cache HIT] Secondary file cache hit for {key}")
             # Write it back to database to keep DB populated
             try:
-                conn = get_db_connection()
-                c = conn.cursor()
-                c.execute(
-                    "INSERT OR REPLACE INTO insights_cache (key, response, created_at) VALUES (?, ?, ?)",
-                    (key, json.dumps(data), generated_at_str)
-                )
-                conn.commit()
-                conn.close()
+                with closing(get_db_connection()) as conn:
+                    c = conn.cursor()
+                    c.execute(
+                        "INSERT OR REPLACE INTO insights_cache (key, response, created_at) VALUES (?, ?, ?)",
+                        (key, json.dumps(data), generated_at_str)
+                    )
+                    conn.commit()
             except Exception as db_err:
                 print(
                     f"Failed to restore DB cache from file: {db_err}")
@@ -317,16 +341,15 @@ def get_cache(key: str) -> Dict[str, Any] | None:
 
 
 def set_cache(key: str, data: Dict[str, Any]):
-    now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = _utcnow().strftime("%Y-%m-%d %H:%M:%S")
     try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute(
-            "INSERT OR REPLACE INTO insights_cache (key, response, created_at) VALUES (?, ?, ?)",
-            (key, json.dumps(data), now_str)
-        )
-        conn.commit()
-        conn.close()
+        with closing(get_db_connection()) as conn:
+            c = conn.cursor()
+            c.execute(
+                "INSERT OR REPLACE INTO insights_cache (key, response, created_at) VALUES (?, ?, ?)",
+                (key, json.dumps(data), now_str)
+            )
+            conn.commit()
     except Exception as e:
         print(f"Cache write error: {e}")
 
@@ -347,7 +370,6 @@ def set_cache(key: str, data: Dict[str, Any]):
                 os.replace(tmp_path, path)
                 print(f"[cache] Secondary cache file persisted (atomic): {path}")
             except Exception:
-                # Clean up temp file on failure
                 try:
                     os.remove(tmp_path)
                 except OSError:
@@ -358,12 +380,13 @@ def set_cache(key: str, data: Dict[str, Any]):
 
 
 def reserve_cache_key(key: str, reserved_by: str = "normal") -> bool:
+    conn = None
     try:
         conn = get_db_connection()
         conn.execute("BEGIN IMMEDIATE;")
         c = conn.cursor()
-        now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        now = datetime.datetime.utcnow()
+        now = _utcnow()
+        now_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
         # Check existing row
         c.execute(
@@ -400,35 +423,33 @@ def reserve_cache_key(key: str, reserved_by: str = "normal") -> bool:
             conn.commit()
             return True
     except sqlite3.IntegrityError:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         return False
     except Exception as e:
         print(f"Error reserving key {key}: {e}")
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         return False
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def delete_cache_key(key: str):
     try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("DELETE FROM insights_cache WHERE key = ?", (key,))
-        conn.commit()
+        with closing(get_db_connection()) as conn:
+            c = conn.cursor()
+            c.execute("DELETE FROM insights_cache WHERE key = ?", (key,))
+            conn.commit()
     except Exception as e:
         print(f"Error deleting key {key}: {e}")
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
 
     # Delete secondary cache file too
     try:
@@ -597,134 +618,146 @@ def generate_insights_llm(city: str, field_type: str, ml_data: List[Dict[str, An
     api_avg = sum(api_vals) / len(api_vals) if api_vals else 0.0
     diff_val = avg_val - api_avg
 
-    # Variable-specific few-shot examples
-    spell_type = "warm spell" if diff_val >= 0 else "cool/mild spell"
-    above_below = "above" if diff_val >= 0 else "below"
-    abs_diff = abs(diff_val)
-    if field_type == "temperature":
-        example_input = f"- City: {city}\n- Weather variable: temperature\n- Weekly Average: {avg_val:.1f}°C\n- Historical Normal: {api_avg:.1f}°C\n- Difference from Normal: {diff_val:+.1f}°C"
-        example_output = f"""{{
-  "summary": "{city} is experiencing a {spell_type} with average temperatures at {avg_val:.1f}°C, which is {abs_diff:.1f}°C {above_below} normal.",
+    # Static, condition-neutral few-shot examples (NEVER interpolate live city or forecast values)
+    _STATIC_EXAMPLES = {
+        "temperature": (
+            "- City: Sampleville\n"
+            "- Weather variable: temperature\n"
+            "- Weekly Average: 18.0°C\n"
+            "- Physical Forecast Normal: 17.2°C\n"
+            "- Difference from Physical Forecast: +0.8°C",
+            """{
+  "summary": "Sampleville is forecast to experience mild temperatures averaging 18.0°C, close to the 17.2°C baseline.",
   "highlights": [
-    "Temperatures average {avg_val:.1f}°C, {above_below} the {api_avg:.1f}°C norm.",
-    "Variance of {diff_val:+.1f}°C indicates different weather conditions."
+    "Weekly mean temperature is projected around 18.0°C (+0.8°C vs physical forecast).",
+    "Moderate diurnal swings make layered seasonal attire practical."
   ],
-  "recommendations": {{
+  "recommendations": {
     "clothing": [
-      "Wear lightweight, loose-fitting, light-colored cotton or linen clothing to stay cool.",
-      "Dress in breathable layers that can be adjusted as temperature fluctuates throughout the day."
+      "Wear adaptable seasonal layers such as a breathable shirt with a light jacket for cooler mornings and evenings."
     ],
     "activities": [
-      "Schedule strenuous outdoor activities during cooler early morning or late evening hours to mitigate heat exhaustion.",
-      "Ensure regular hydration breaks and access to air-conditioned spaces."
+      "Favorable conditions for outdoor walking, cycling, and daytime recreation."
     ],
     "travel": [
-      "Verify vehicle engine cooling systems, check tire pressure (prone to rise in heat), and carry drinking water.",
-      "Avoid leaving pets or passengers in parked vehicles under any circumstances."
+      "Standard road and commuting conditions are expected with no temperature-driven hazards."
     ],
     "custom_advice": [
-      "Grid load management: Set thermostats to 24-26°C to prevent excessive power consumption.",
-      "Irrigate agriculture crops in the evening to reduce water loss from evaporation."
+      "Moderate heating and cooling demand across residential and commercial buildings."
     ]
-  }}
-}}"""
-    elif field_type == "humidity":
-        example_input = f"- City: {city}\n- Weather variable: humidity\n- Weekly Average: {avg_val:.1f}%\n- Historical Normal: {api_avg:.1f}%\n- Difference from Normal: {diff_val:+.1f}%"
-        example_output = f"""{{
-  "summary": "{city} is seeing {'elevated humidity' if diff_val >= 0 else 'lower humidity'} at {avg_val:.1f}% average, {abs_diff:.1f}% {above_below} typical baseline.",
+  }
+}""",
+        ),
+        "humidity": (
+            "- City: Sampleville\n"
+            "- Weather variable: humidity\n"
+            "- Weekly Average: 62.0%\n"
+            "- Physical Forecast Normal: 58.0%\n"
+            "- Difference from Physical Forecast: +4.0%",
+            """{
+  "summary": "Sampleville is expected to see moderate relative humidity averaging 62.0%, slightly above the 58.0% baseline.",
   "highlights": [
-    "Humidity is averaging {avg_val:.1f}%.",
-    "A {diff_val:+.1f}% difference affects local moisture levels."
+    "Average humidity sits near 62.0% (+4.0% above physical forecast).",
+    "Indoor ventilation keeps ambient comfort balanced."
   ],
-  "recommendations": {{
+  "recommendations": {
     "clothing": [
-      "Wear breathable, loose-fitting cotton or moisture-wicking synthetic clothing to assist body cooling.",
-      "Use sweatbands and keep a clean towel handy for outdoor tasks."
+      "Choose breathable fabrics matched to the ambient temperature."
     ],
     "activities": [
-      "Plan indoor or low-intensity activities if outdoor humidity feels oppressive or causes breathing discomfort.",
-      "Ensure high electrolyte and fluid intake during workouts."
+      "Normal outdoor and indoor routines can proceed comfortably with standard hydration."
     ],
     "travel": [
-      "Run vehicle defoggers/AC to keep windshields clear in heavy mist.",
-      "Reduce driving speed in case of sudden visibility drop from dense humidity haze."
+      "Maintain normal cabin ventilation and check visibility during early-morning dew."
     ],
     "custom_advice": [
-      "Run indoor dehumidifiers and ensure proper air circulation to mitigate mold/mildew risk.",
-      "Apply preventative anti-fungal treatments to agricultural crops sensitive to dampness."
+      "Keep indoor airflow steady in enclosed storage areas."
     ]
-  }}
-}}"""
-    elif field_type == "precipitation":
-        example_input = f"- City: {city}\n- Weather variable: precipitation\n- Weekly Average: {avg_val:.1f}mm\n- Historical Normal: {api_avg:.1f}mm\n- Difference from Normal: {diff_val:+.1f}mm"
-        example_output = f"""{{
-  "summary": "{city} expects {'active weather with rain/snow' if diff_val >= 0 else 'dry weather'} of {avg_val:.1f}mm, compared to the {api_avg:.1f}mm norm.",
+  }
+}""",
+        ),
+        "precipitation": (
+            "- City: Sampleville\n"
+            "- Weather variable: precipitation\n"
+            "- Weekly Average: 3.2mm\n"
+            "- Physical Forecast Normal: 2.5mm\n"
+            "- Difference from Physical Forecast: +0.7mm",
+            """{
+  "summary": "Sampleville is forecast to receive light daily precipitation averaging 3.2mm compared to the 2.5mm baseline.",
   "highlights": [
-    "Precipitation is expected to average {avg_val:.1f}mm.",
-    "Variance of {diff_val:+.1f}mm compared to historical baseline."
+    "Expected precipitation averages 3.2mm (+0.7mm vs physical forecast).",
+    "Intermittent damp surfaces are likely during passing showers."
   ],
-  "recommendations": {{
+  "recommendations": {
     "clothing": [
-      "Carry a sturdy umbrella, wear a waterproof jacket with a hood, and water-resistant footwear.",
-      "Use quick-dry outer layers to avoid dampness during travel."
+      "Carry a compact umbrella and wear water-resistant outerwear and closed-toe footwear."
     ],
     "activities": [
-      "Keep outdoor plans highly flexible and prepare indoor alternatives in case of sudden rain.",
-      "Avoid hiking or cycling on muddy, low-traction paths."
+      "Keep flexible outdoor schedules and watch for slick paths during showers."
     ],
     "travel": [
-      "Drive cautiously at reduced speeds on wet or slippery roads, keeping a safe distance from other vehicles.",
-      "Avoid driving through accumulated water in underpasses or low-lying zones."
+      "Allow extra braking distance on wet roadways and keep windshield wipers ready."
     ],
     "custom_advice": [
-      "Clear debris from building gutters and storm drainage inlets to prevent water logging.",
-      "Protect agricultural harvests and outdoor equipment from getting drenched."
+      "Check rooftop gutters and local drainage channels to ensure smooth runoff."
     ]
-  }}
-}}"""
-    else:  # wind_radiation
-        example_input = f"- City: {city}\n- Weather variable: wind_radiation\n- Weekly Average: {avg_val:.1f}{unit}\n- Historical Normal: {api_avg:.1f}{unit}\n- Difference from Normal: {diff_val:+.1f}{unit}"
-        example_output = f"""{{
-  "summary": "{city} is expecting {'brisk wind patterns' if diff_val >= 0 else 'calmer wind patterns'} of {avg_val:.1f}{unit}, compared to the {api_avg:.1f}{unit} norm.",
+  }
+}""",
+        ),
+        "wind_radiation": (
+            "- City: Sampleville\n"
+            "- Weather variable: wind_radiation\n"
+            "- Weekly Average: 22.0km/h\n"
+            "- Physical Forecast Normal: 19.5km/h\n"
+            "- Difference from Physical Forecast: +2.5km/h",
+            """{
+  "summary": "Sampleville expects moderate breezes averaging 22.0km/h, slightly brisker than the 19.5km/h baseline.",
   "highlights": [
-    "Average wind speed is {avg_val:.1f}{unit}.",
-    "Variance of {diff_val:+.1f}{unit} compared to typical records."
+    "Average wind speed is forecast around 22.0km/h (+2.5km/h vs physical forecast).",
+    "Gusty intervals may occur on exposed corridors."
   ],
-  "recommendations": {{
+  "recommendations": {
     "clothing": [
-      "Wear windbreaker jackets, secure loose articles of clothing, and wear goggles or sunglasses to protect eyes from dust.",
-      "Use sunscreen and UV-resistant clothing if winds are accompanied by clear sunny skies."
+      "Wear a light wind-resistant outer layer matched to the local temperature."
     ],
     "activities": [
-      "Avoid outdoor work or recreation near tall trees, power lines, or loose structures.",
-      "Favorable conditions for wind-related sports and wind energy harvesting."
+      "Suitable for most outdoor activities; secure lightweight gear in open areas."
     ],
     "travel": [
-      "Maintain a firm grip on the steering wheel, especially when driving high-profile vehicles on open roads or bridges.",
-      "Expect minor delays due to possible debris or branches on the roadway."
+      "Stay alert for minor crosswinds on bridges and open highways."
     ],
     "custom_advice": [
-      "Secure loose outdoor furniture, signs, and scaffolding to prevent wind hazard.",
-      "Monitor local wind turbine output as power generation capacity is expected to spike."
+      "Check loose patio items and monitor steady wind-generation output."
     ]
-  }}
-}}"""
+  }
+}""",
+        ),
+    }
 
-    prompt = f"""You are a professional weather forecaster and meteorologist. Write a detailed weather analysis and practical recommendations for {city} based on the following forecast:
-- Weather variable: {field_type}
-- Weekly Average: {avg_val:.1f}{unit}
-- Historical Normal: {api_avg:.1f}{unit}
-- Difference from Normal: {diff_val:.1f}{unit}
+    example_input, example_output = _STATIC_EXAMPLES.get(
+        field_type, _STATIC_EXAMPLES["wind_radiation"]
+    )
 
-Output your response STRICTLY as a single JSON object. Follow the schema and tone shown in the example below. Do not output any markdown code block formatting or explanations outside the JSON.
+    prompt = f"""You are a professional meteorologist. Follow the JSON schema shown in the example below, then analyze the ACTUAL forecast at the bottom.
+Rules:
+1. Tailor ALL clothing, activity, travel, and sector recommendations strictly to the ACTUAL forecast numbers (for example: insulated winter gear below 10°C, layered attire for 10-24°C, light breathable heat protection only above 28°C).
+2. Mention the ACTUAL city name and numbers — never copy "Sampleville" or the example numbers.
+3. Output STRICTLY a single valid JSON object with no markdown fences or extra text.
 
 Example Input:
 {example_input}
 
-Example Output (JSON only):
+Example Output:
 {example_output}
 
-Response (JSON only, no markdown blocks, no extra text):"""
+Actual Input:
+- City: {city}
+- Weather variable: {field_type}
+- Weekly Average: {avg_val:.1f}{unit}
+- Physical Forecast Normal: {api_avg:.1f}{unit}
+- Difference from Physical Forecast: {diff_val:+.1f}{unit}
+
+Actual Output (JSON only):"""
 
     messages = [
         {"role": "system", "content": "You are a professional weather analyst. You output responses strictly in JSON format. Do not write markdown blocks or explanation outside the JSON."},
@@ -773,7 +806,6 @@ Response (JSON only, no markdown blocks, no extra text):"""
 
         # If still failed, try regex key-value recovery
         if parsed_data is None:
-            import re
             summary_match = re.search(
                 r'"summary"\s*:\s*"([^"]*)"', cleaned_result)
             summary = summary_match.group(1) if summary_match else None
@@ -825,15 +857,41 @@ Response (JSON only, no markdown blocks, no extra text):"""
                     }
                 }
 
-        # Verify JSON properties exist
+        # Verify JSON properties exist and sanity-check against example leakage / thermal contradictions
         if parsed_data and "summary" in parsed_data and "highlights" in parsed_data and "recommendations" in parsed_data:
             recs = parsed_data["recommendations"]
-            if all(k in recs for k in ["clothing", "activities", "travel", "custom_advice"]):
-                # Ensure fields are lists
+            if isinstance(recs, dict) and all(k in recs for k in ["clothing", "activities", "travel", "custom_advice"]):
                 for k in ["clothing", "activities", "travel", "custom_advice"]:
                     if isinstance(recs[k], str):
                         recs[k] = [recs[k]]
-                return parsed_data
+
+                raw_dump = json.dumps(parsed_data).lower()
+                leaked_example = "sampleville" in raw_dump and "sampleville" not in city.lower()
+                cold_heat_contradiction = (
+                    field_type == "temperature"
+                    and avg_val < 12.0
+                    and any(
+                        phrase in " ".join(recs.get("clothing", [])).lower()
+                        for phrase in ("stay cool", "heat exhaustion", "linen clothing", "lightweight cotton")
+                    )
+                )
+                hot_freeze_contradiction = (
+                    field_type == "temperature"
+                    and avg_val > 25.0
+                    and any(
+                        phrase in " ".join(recs.get("clothing", [])).lower()
+                        for phrase in ("heavy winter", "thermal base", "insulated boots")
+                    )
+                )
+                if leaked_example:
+                    print(f"[llm-guard] Detected few-shot example leakage for {city}; falling back to deterministic advice.")
+                else:
+                    if cold_heat_contradiction or hot_freeze_contradiction:
+                        print(f"[llm-guard] Replaced contradictory clothing recommendations for {city} ({avg_val:.1f}°C).")
+                        parsed_data["recommendations"] = get_rich_recommendations(
+                            field_type, avg_val, diff_val, unit
+                        )
+                    return parsed_data
     except Exception as e:
         print(
             f"LLM generation or JSON parsing failed for {city} ({field_type}): {e}")
@@ -856,72 +914,120 @@ Response (JSON only, no markdown blocks, no extra text):"""
 
 class TriggerRequest(BaseModel):
     city: str
-    latitude: float
-    longitude: float
+    latitude: float = Field(..., ge=-90.0, le=90.0)
+    longitude: float = Field(..., ge=-180.0, le=180.0)
     priority: str = "low"
+    insight_type: str | None = None
     forecast_signature: str | None = None
 
 
-triggered_tasks = []
+triggered_tasks: List[Dict[str, Any]] = []
 triggered_tasks_lock = threading.Lock()
 crawler_wakeup_event = threading.Event()
 current_task_interrupt = threading.Event()
 
 
+def _resolve_pod_field_types() -> List[str]:
+    env_type = os.environ.get("INSIGHT_TYPE")
+    if env_type:
+        norm = env_type.replace("-", "_").lower().strip()
+        if norm in ALLOWED_INSIGHT_TYPES:
+            return [norm]
+    return ["temperature", "humidity", "precipitation", "wind_radiation"]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    update_last_activity()
+    print("Starting crawler thread on startup...")
+    start_background_crawler()
+    yield
+
+
+app = FastAPI(
+    title="Scalable Weather App - AI Insights Service",
+    version="1.1.0",
+    lifespan=lifespan,
+)
+
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "model": model_name,
+        "background_crawler": RUN_BACKGROUND_CRAWLER,
+        "insight_types": _resolve_pod_field_types(),
+    }
+
+
 @app.post("/api/ai/trigger")
 def trigger_endpoint(req: TriggerRequest):
-    insight_type = os.environ.get("INSIGHT_TYPE")
-    if insight_type:
-        normalized_type = insight_type.replace("-", "_").lower().strip()
-        cache_key = f"{round(req.latitude, 2)}_{round(req.longitude, 2)}_{normalized_type}"
+    if req.insight_type:
+        target_types = [normalize_insight_type(req.insight_type)]
+    else:
+        target_types = _resolve_pod_field_types()
 
-        # Check cache and signature
+    types_to_queue = []
+    for normalized_type in target_types:
+        cache_key = f"{round(req.latitude, 2)}_{round(req.longitude, 2)}_{normalized_type}"
         cached_data = get_cache(cache_key)
         if cached_data:
             if cached_data.get("status") == "generating":
-                # Already generating, ignore duplicate trigger
                 print(
                     f"[trigger] Ignored trigger for {req.city} ({normalized_type}) - status is generating")
-                return {"status": "ignored", "reason": "already_generating"}
+                continue
 
-            # It is completed. Check signature!
             cached_sig = cached_data.get("forecast_signature")
             if req.forecast_signature and cached_sig == req.forecast_signature:
                 print(
                     f"[trigger] Ignored trigger for {req.city} ({normalized_type}) - identical forecast signature: {cached_sig}")
-                return {"status": "ignored", "reason": "identical_signature"}
+                continue
 
-            # If they don't match, we invalidate the cache key so we can regenerate!
             print(
                 f"[trigger] Invalidation trigger for {req.city} ({normalized_type}) - signature changed from {cached_sig} to {req.forecast_signature}")
             delete_cache_key(cache_key)
+        types_to_queue.append(normalized_type)
+
+    if not types_to_queue:
+        return {"status": "ignored", "reason": "up_to_date_or_generating"}
 
     print(
-        f"[trigger] Received trigger for {req.city} ({req.latitude}, {req.longitude}) with priority={req.priority}")
+        f"[trigger] Received trigger for {req.city} ({req.latitude}, {req.longitude}) "
+        f"types={types_to_queue} with priority={req.priority}")
 
     with triggered_tasks_lock:
-        task = {
-            "city": req.city,
-            "lat": req.latitude,
-            "lon": req.longitude,
-            "priority": req.priority,
-            "timestamp": time.time()
-        }
-        # Insert high priority tasks at the front of the queue, low priority at the back
-        if req.priority == "high":
-            triggered_tasks.insert(0, task)
-            current_task_interrupt.set()
-        else:
-            triggered_tasks.append(task)
+        task_key = (round(req.latitude, 2), round(req.longitude, 2), tuple(types_to_queue))
+        already_queued = any(
+            (round(t["lat"], 2), round(t["lon"], 2), tuple(t.get("field_types", []))) == task_key
+            for t in triggered_tasks
+        )
+        if not already_queued:
+            task = {
+                "city": req.city,
+                "lat": req.latitude,
+                "lon": req.longitude,
+                "priority": req.priority,
+                "field_types": types_to_queue,
+                "timestamp": time.time(),
+            }
+            if req.priority == "high":
+                triggered_tasks.insert(0, task)
+                current_task_interrupt.set()
+            else:
+                triggered_tasks.append(task)
 
     crawler_wakeup_event.set()
-    return {"status": "success", "message": f"Trigger queued with priority {req.priority}"}
+    return {
+        "status": "success",
+        "message": f"Trigger queued for {types_to_queue} with priority {req.priority}",
+    }
 
 
 def process_city_insights(city_name: str, lat: float, lon: float, field_types: list, is_high_priority: bool = False):
     for field_type in field_types:
-        # Check if we should abort due to high priority interrupt
-        if current_task_interrupt.is_set():
+        # Check if we should abort low-priority crawl due to a high-priority interrupt
+        if not is_high_priority and current_task_interrupt.is_set():
             print(
                 f"[crawler] Aborted insights generation for {city_name} due to high-priority interrupt.")
             break
@@ -976,7 +1082,7 @@ def process_city_insights(city_name: str, lat: float, lon: float, field_types: l
             if not reserve_cache_key(cache_key, reserved_by="background" if RUN_BACKGROUND_CRAWLER else "normal"):
                 continue
 
-            if current_task_interrupt.is_set():
+            if not is_high_priority and current_task_interrupt.is_set():
                 print(
                     f"[crawler] Aborting before LLM generation for {city_name} due to interrupt.")
                 delete_cache_key(cache_key)
@@ -998,7 +1104,7 @@ def process_city_insights(city_name: str, lat: float, lon: float, field_types: l
                 "longitude": lon,
                 "type": normalized_field_type,
                 "cached": False,
-                "generated_at": datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+                "generated_at": _utcnow().strftime("%Y-%m-%d %H:%M:%S"),
                 "insights": insights,
                 "forecast_signature": incoming_sig
             }
@@ -1011,9 +1117,9 @@ def process_city_insights(city_name: str, lat: float, lon: float, field_types: l
             print(f"Error in background generation for {city_name}: {e}")
             delete_cache_key(cache_key)
 
-        # Sleep with sub-interval checks so we can abort quickly
+        # Sleep with sub-interval checks so low-priority tasks can abort quickly
         for _ in range(25):
-            if current_task_interrupt.is_set():
+            if not is_high_priority and current_task_interrupt.is_set():
                 break
             time.sleep(0.1)
 
@@ -1022,36 +1128,27 @@ def background_crawler():
     time.sleep(15)  # Wait for initial start
     print("Background crawler thread started.")
 
-    cities_file = os.path.join(os.path.dirname(
-        __file__), "training_cities.json")
-    if not os.path.exists(cities_file):
-        cities_file = "/app/training_cities.json"
+    candidate_cities_files = [
+        os.path.join(os.path.dirname(__file__), "training_cities.json"),
+        "/app/training_cities.json",
+        "/app/pretrained/training_cities.json",
+        os.path.join(DB_DIR, "training_cities.json"),
+    ]
+    cities_file = next((p for p in candidate_cities_files if os.path.exists(p)), None)
 
-    if not os.path.exists(cities_file):
-        print(f"Warning: training_cities.json not found. Background generation skipped.")
-        return
-
-    try:
-        with open(cities_file, "r", encoding="utf-8") as f:
-            cities = json.load(f)
-        import random
-        random.shuffle(cities)
-    except Exception as e:
-        print(f"Failed to load training cities: {e}")
-        return
-
-    # Determine what field type this pod handles from environment
-    insight_type = os.environ.get("INSIGHT_TYPE")
-    if insight_type:
-        normalized_insight = insight_type.replace("-", "_")
-        field_types = [normalized_insight]
-        print(
-            f"[crawler] Pod configured to handle ONLY insight type: {normalized_insight}")
+    cities = []
+    if cities_file:
+        try:
+            with open(cities_file, "r", encoding="utf-8") as f:
+                cities = json.load(f)
+            random.shuffle(cities)
+        except Exception as e:
+            print(f"Failed to load training cities from {cities_file}: {e}")
     else:
-        field_types = ["temperature", "humidity",
-                       "precipitation", "wind_radiation"]
-        print(
-            f"[crawler] Pod configured to handle ALL insight types: {field_types}")
+        print("Warning: training_cities.json not found. Idle crawler skipped (triggered tasks still processed).")
+
+    field_types = _resolve_pod_field_types()
+    print(f"[crawler] Pod configured to handle insight types: {field_types}")
 
     while True:
         try:
@@ -1069,16 +1166,17 @@ def background_crawler():
                 city_name = task_to_run["city"]
                 lat = task_to_run["lat"]
                 lon = task_to_run["lon"]
+                task_field_types = task_to_run.get("field_types") or field_types
                 print(
-                    f"[crawler] Processing triggered task: {city_name} ({lat}, {lon}) with high_priority={is_high}")
+                    f"[crawler] Processing triggered task: {city_name} ({lat}, {lon}) "
+                    f"types={task_field_types} high_priority={is_high}")
 
                 process_city_insights(
-                    city_name, lat, lon, field_types, is_high_priority=is_high)
+                    city_name, lat, lon, task_field_types, is_high_priority=is_high)
                 continue
 
             # If we are a normal service, we only process triggered tasks.
-            # If there are no triggered tasks, we just wait/sleep.
-            if not RUN_BACKGROUND_CRAWLER:
+            if not RUN_BACKGROUND_CRAWLER or not cities:
                 crawler_wakeup_event.clear()
                 crawler_wakeup_event.wait(10)
                 continue
@@ -1121,20 +1219,9 @@ def background_crawler():
             time.sleep(10)
 
 
-RUN_BACKGROUND_CRAWLER = os.environ.get(
-    "RUN_BACKGROUND_CRAWLER", "true").lower() == "true"
-
-
 def start_background_crawler():
     t = threading.Thread(target=background_crawler, daemon=True)
     t.start()
-
-
-@app.on_event("startup")
-def startup_event():
-    update_last_activity()
-    print("Starting crawler thread on startup...")
-    start_background_crawler()
 
 
 @app.post("/api/ai/activity")
@@ -1146,8 +1233,8 @@ def report_activity():
 @app.post("/api/ai/insights")
 def get_insights(
     city: str = Query(..., description="City name"),
-    latitude: float = Query(..., description="Latitude"),
-    longitude: float = Query(..., description="Longitude"),
+    latitude: float = Query(..., ge=-90.0, le=90.0, description="Latitude"),
+    longitude: float = Query(..., ge=-180.0, le=180.0, description="Longitude"),
     type: str = Query(
         "temperature", description="Weather field type: temperature, humidity, precipitation, wind_radiation"),
     forecast: ForecastData = None
@@ -1158,8 +1245,8 @@ def get_insights(
         raise HTTPException(
             status_code=400, detail="Forecast data must be provided in request body")
 
-    # Generate stable cache key using normalized type
-    normalized_type = type.replace("-", "_").lower().strip()
+    # Validate and normalize insight type (prevents cache-key path traversal)
+    normalized_type = normalize_insight_type(type)
     cache_key = f"{round(latitude, 2)}_{round(longitude, 2)}_{normalized_type}"
 
     # Pre-compute incoming signature from the forecast data
@@ -1216,7 +1303,7 @@ def get_insights(
                 "longitude": forecast.longitude,
                 "type": normalized_type,
                 "cached": False,
-                "generated_at": datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+                "generated_at": _utcnow().strftime("%Y-%m-%d %H:%M:%S"),
                 "insights": insights,
                 "forecast_signature": incoming_sig
             }
@@ -1256,13 +1343,13 @@ def get_insights(
 @app.get("/api/ai/insights/status")
 def get_insights_status(
     city: str = Query(...),
-    latitude: float = Query(...),
-    longitude: float = Query(...),
+    latitude: float = Query(..., ge=-90.0, le=90.0),
+    longitude: float = Query(..., ge=-180.0, le=180.0),
     type: str = Query("temperature"),
 ):
     """Lightweight poll endpoint — does NOT trigger generation, just checks cache."""
     update_last_activity()
-    normalized_type = type.replace("-", "_").lower().strip()
+    normalized_type = normalize_insight_type(type)
     cache_key = f"{round(latitude, 2)}_{round(longitude, 2)}_{normalized_type}"
     cached_data = get_cache(cache_key)
     if cached_data is None:

@@ -1,204 +1,204 @@
 """
-manage_api_keys.py  —  Inject or scrub the OpenWeather API key across the workspace.
-======================================================================================
+manage_api_keys.py — Safe secret management helper (no tracked-file mutation).
+==============================================================================
+
+Manages secrets via:
+  1. Untracked `.env` files for Docker Compose and local development.
+  2. Kubernetes Secrets (`weather-app-secrets`) piped over stdin to
+     `kubectl apply -f -` (never passing secrets on CLI argv and never
+     mutating Git-tracked files).
 
 Usage:
-    python manage_api_keys.py inject <API_KEY>    # Replace placeholder with real key
-    python manage_api_keys.py scrub               # Replace real key with placeholder
-
-The script never stores the API key in any persistent file.
-
-Primary files are checked first for speed; a full workspace walk catches anything
-that was missed.
+    python manage_api_keys.py init-env
+    python manage_api_keys.py apply-k8s-secret [--namespace scalable-weather-app]
+    python manage_api_keys.py clean-env
 """
+
+import argparse
+import getpass
+import json
 import os
+import secrets
+import subprocess
 import sys
 
-PLACEHOLDER = "YOUR_OPENWEATHER_API_KEY"
-SCRIPT_NAMES = {
-    "manage_api_keys.py",
-    "deploy.ps1",
-    "deploy.sh",
-    "pom.xml",
-    "wait-time-configuration.md",
-    "README.md",
-}
-
-# Files to check first before doing a full recursive walk
-PRIMARY_FILES = [
-    "backend/src/main/resources/application.properties",
-    "backend/src/main/java/com/weatherapp/backend/service/WeatherService.java",
-    "docker-compose.yml",
-    "k8s/backend.yaml",
-]
-
-# Directories to skip during the full workspace walk
-EXCLUDE_DIRS = {
-    ".git", "node_modules", "venv", ".venv", ".idea",
-    "target", "pretrained", "build", "dist", "__pycache__",
-}
-
-# File extensions to check during the full walk (text-based only)
-INCLUDE_EXTENSIONS = {
-    ".properties", ".yaml", ".yml", ".java", ".py",
-    ".sh", ".ps1", ".xml", ".json", ".env", ".txt", ".md",
-}
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+ENV_PATH = os.path.join(ROOT_DIR, ".env")
+DEFAULT_NAMESPACE = "scalable-weather-app"
+SECRET_NAME = "weather-app-secrets"
 
 
-def get_gitignore_exclude_dirs(base_dir: str) -> set:
-    """Parse .gitignore to find directories that should be excluded from scanning."""
-    exclude = set(EXCLUDE_DIRS)
-    gitignore_path = os.path.join(base_dir, ".gitignore")
-    if os.path.isfile(gitignore_path):
-        try:
-            with open(gitignore_path, "r", encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    clean = line.replace("**/", "").replace("/*", "").strip("/")
-                    if not clean or clean in ("*", "**", "."):
-                        continue
-                    
-                    is_dir = line.endswith("/")
-                    if not is_dir:
-                        # Check if it physically exists as a directory
-                        test_path = os.path.join(base_dir, clean)
-                        if os.path.isdir(test_path):
-                            is_dir = True
-                    
-                    if is_dir:
-                        name = os.path.basename(clean)
-                        if name and name not in ("*", "**", "."):
-                            exclude.add(name)
-        except Exception as exc:
-            print(f"  [WARNING] Could not parse .gitignore for exclude dirs: {exc}")
-    return exclude
+def _load_dotenv(path: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not os.path.isfile(path):
+        return values
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                values[key] = val
+    return values
 
 
-def _replace_in_file(filepath: str, src: str, dst: str) -> bool:
-    """Replace all occurrences of *src* with *dst* in *filepath*."""
+def _prompt_secret(prompt_text: str, allow_empty: bool = False) -> str:
     try:
-        with open(filepath, "r", encoding="utf-8", errors="ignore") as fh:
-            content = fh.read()
-        if src not in content:
-            return False
-        label = "placeholder" if src == PLACEHOLDER else "API key"
-        print(f"  [{label} found] {filepath}")
-        new_content = content.replace(src, dst)
-        with open(filepath, "w", encoding="utf-8", newline="") as fh:
-            fh.write(new_content)
-        return True
-    except Exception as exc:
-        print(f"  [ERROR] {filepath}: {exc}")
-        return False
+        value = getpass.getpass(prompt_text)
+    except Exception:
+        value = input(prompt_text)
+    value = value.strip()
+    if not value and not allow_empty:
+        print("ERROR: Value must not be empty.", file=sys.stderr)
+        sys.exit(1)
+    return value
 
 
-def _run(mode: str, api_key: str) -> int:
-    """
-    Run a single-pass inject or scrub across the workspace.
+def _resolve_value(env_key: str, dotenv_vals: dict[str, str], default: str | None = None) -> str | None:
+    val = os.environ.get(env_key)
+    if val is not None and val.strip():
+        return val.strip()
+    val = dotenv_vals.get(env_key)
+    if val is not None and val.strip():
+        return val.strip()
+    return default
 
-    mode    : 'inject'  →  replace PLACEHOLDER with api_key
-              'scrub'   →  replace api_key with PLACEHOLDER
-    api_key : the actual API key (required for both directions)
-    """
+
+def cmd_init_env(_args: argparse.Namespace) -> int:
+    existing = _load_dotenv(ENV_PATH)
+
+    api_key = os.environ.get("OPENWEATHER_API_KEY", "").strip()
     if not api_key:
-        print("ERROR: API key must not be empty.")
-        return 1
+        api_key = _prompt_secret(
+            "Enter OpenWeather API Key (leave blank to use Open-Meteo fallback): ",
+            allow_empty=True,
+        )
 
-    if mode == "inject":
-        src, dst = PLACEHOLDER, api_key
-        action_label = "Injecting API key"
-    elif mode == "scrub":
-        src, dst = api_key, PLACEHOLDER
-        action_label = "Scrubbing API key"
-    else:
-        print(f"ERROR: Unknown mode '{mode}'. Use 'inject' or 'scrub'.")
-        return 1
+    db_user = _resolve_value("POSTGRES_USER", existing, "postgres") or "postgres"
+    db_name = _resolve_value("POSTGRES_DB", existing, "weatherdb") or "weatherdb"
+    db_pass = _resolve_value("POSTGRES_PASSWORD", existing)
+    if not db_pass or db_pass == "change_me_local_dev_only":
+        db_pass = secrets.token_urlsafe(18)
+        print("Generated random local POSTGRES_PASSWORD in .env.")
 
-    print(f"\n{action_label} — checking files...\n")
-    modified = set()
+    cors_origins = (
+        _resolve_value(
+            "CORS_ALLOWED_ORIGINS",
+            existing,
+            "http://localhost:*,http://127.0.0.1:*",
+        )
+        or "http://localhost:*,http://127.0.0.1:*"
+    )
 
-    # 1. Fast-path: primary files
-    print("--- Primary files ---")
-    # Always resolve paths relative to this script's location (project root),
-    # not the caller's cwd — deploy.sh may have cd'd into ml-service/ by the time it calls scrub.
-    base = os.path.dirname(os.path.abspath(__file__))
-    for rel in PRIMARY_FILES:
-        fpath = os.path.join(base, rel.replace("/", os.sep))
-        if os.path.isfile(fpath):
-            if _replace_in_file(fpath, src, dst):
-                modified.add(fpath)
-        else:
-            print(f"  [not found] {rel}")
+    lines = [
+        "# Local development secrets (gitignored — never commit)",
+        f"OPENWEATHER_API_KEY={api_key}",
+        f"POSTGRES_DB={db_name}",
+        f"POSTGRES_USER={db_user}",
+        f"POSTGRES_PASSWORD={db_pass}",
+        f"CORS_ALLOWED_ORIGINS={cors_origins}",
+        "",
+    ]
 
-    # 2. Full workspace walk for anything else
-    print("\n--- Full workspace scan ---")
-    exclude_dirs = get_gitignore_exclude_dirs(base)
-    for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d not in exclude_dirs]
-        for name in files:
-            if name in SCRIPT_NAMES:
-                continue
-            _, ext = os.path.splitext(name)
-            if ext not in INCLUDE_EXTENSIONS:
-                continue
-            fpath = os.path.join(root, name)
-            if fpath in modified:
-                continue
-            if _replace_in_file(fpath, src, dst):
-                modified.add(fpath)
+    with open(ENV_PATH, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines))
 
-    print(f"\nDone. Modified {len(modified)} file(s).")
+    if os.name == "posix":
+        os.chmod(ENV_PATH, 0o600)
+
+    print(f"Wrote untracked local environment file: {ENV_PATH}")
     return 0
 
 
-def _prompt_for_key(prompt_text: str) -> str:
-    """Prompt the user interactively for the API key (no echo)."""
-    import getpass
-    try:
-        key = getpass.getpass(prompt_text)
-    except Exception:
-        key = input(prompt_text)
-    return key.strip()
+def cmd_apply_k8s_secret(args: argparse.Namespace) -> int:
+    dotenv_vals = _load_dotenv(ENV_PATH)
+
+    api_key = _resolve_value("OPENWEATHER_API_KEY", dotenv_vals)
+    if api_key is None:
+        api_key = _prompt_secret(
+            "Enter OpenWeather API Key (leave blank to use Open-Meteo fallback): ",
+            allow_empty=True,
+        )
+
+    db_user = _resolve_value("POSTGRES_USER", dotenv_vals, "postgres") or "postgres"
+    db_pass = _resolve_value("POSTGRES_PASSWORD", dotenv_vals)
+    if not db_pass or db_pass == "change_me_local_dev_only":
+        db_pass = secrets.token_urlsafe(18)
+
+    secret_manifest = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": SECRET_NAME,
+            "namespace": args.namespace,
+        },
+        "type": "Opaque",
+        "stringData": {
+            "OPENWEATHER_API_KEY": api_key,
+            "POSTGRES_USER": db_user,
+            "POSTGRES_PASSWORD": db_pass,
+        },
+    }
+
+    # Pipe JSON manifest over stdin so secret values never appear in process argv or disk files.
+    proc = subprocess.run(
+        ["kubectl", "apply", "-f", "-"],
+        input=json.dumps(secret_manifest),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        print(f"ERROR applying Kubernetes Secret: {proc.stderr.strip()}", file=sys.stderr)
+        return proc.returncode
+
+    print(f"Kubernetes Secret '{SECRET_NAME}' applied in namespace '{args.namespace}'.")
+    return 0
 
 
-def main():
-    args = sys.argv[1:]
-
-    if not args or args[0] in ("-h", "--help"):
-        print(__doc__)
-        sys.exit(0)
-
-    mode = args[0].lower()
-
-    if mode == "inject":
-        if len(args) >= 2:
-            api_key = args[1]
-        else:
-            api_key = _prompt_for_key("Enter OpenWeather API Key to inject: ")
-        if not api_key:
-            print("ERROR: No API key provided. Aborting.")
-            sys.exit(1)
-        sys.exit(_run("inject", api_key))
-
-    elif mode == "scrub":
-        if len(args) >= 2:
-            api_key = args[1]
-        else:
-            api_key = _prompt_for_key(
-                "Enter the API key to scrub (so we know what to replace): "
-            )
-        if not api_key:
-            print("ERROR: No API key provided. Aborting.")
-            sys.exit(1)
-        sys.exit(_run("scrub", api_key))
-
+def cmd_clean_env(_args: argparse.Namespace) -> int:
+    if os.path.isfile(ENV_PATH):
+        os.remove(ENV_PATH)
+        print(f"Removed {ENV_PATH}")
     else:
-        print(f"ERROR: Unknown command '{mode}'. Use 'inject' or 'scrub'.")
-        print(__doc__)
-        sys.exit(1)
+        print(f"No .env file found at {ENV_PATH}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Manage .env and Kubernetes Secrets safely without modifying tracked files."
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("init-env", help="Create/update untracked local .env file")
+
+    k8s_parser = sub.add_parser(
+        "apply-k8s-secret",
+        help="Create/update Kubernetes Secret weather-app-secrets via stdin",
+    )
+    k8s_parser.add_argument(
+        "--namespace",
+        default=DEFAULT_NAMESPACE,
+        help=f"Target Kubernetes namespace (default: {DEFAULT_NAMESPACE})",
+    )
+
+    sub.add_parser("clean-env", help="Remove local untracked .env file")
+
+    args = parser.parse_args()
+    if args.command == "init-env":
+        return cmd_init_env(args)
+    if args.command == "apply-k8s-secret":
+        return cmd_apply_k8s_secret(args)
+    if args.command == "clean-env":
+        return cmd_clean_env(args)
+
+    parser.print_help()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

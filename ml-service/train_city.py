@@ -3,7 +3,7 @@ train_city.py  —  runs INSIDE the container / Kubernetes pod.
 ================================================================
 
 Used exclusively for retraining the global model when a NEW city
-(not in the original 1000) is requested.
+(not in the pre-trained city index) is requested.
 
 Behaviour
 ---------
@@ -15,21 +15,24 @@ Behaviour
 
 This script is intentionally lightweight — it runs on CPU inside
 the service container (no GPU required) and completes in minutes.
-Full 1000-city training with CUDA is done LOCALLY via train_local.py
-before the Docker image is built.
+Initial multi-city pre-training (with optional CUDA) is done LOCALLY via
+train_local.py before the Docker image is built.
 """
-import pandas as pd
+import argparse
+import datetime
+import json
 import os
 import sys
-import json
+import tempfile
 import time
-import datetime
-import requests
+
 import numpy as np
+import pandas as pd
+import requests
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import TensorDataset, DataLoader
+from torch.utils.data import DataLoader, TensorDataset
 
 # ------------------------------------------------------------------ #
 # Paths  (same layout as model.py)
@@ -37,10 +40,21 @@ from torch.utils.data import TensorDataset, DataLoader
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
 PRETRAINED_DIR = os.path.join(_BASE, "pretrained")
+PRETRAINED_BAKED_DIR = os.path.join(_BASE, "pretrained_baked")
 MODEL_PATH = os.path.join(PRETRAINED_DIR, "global_weather_model.pth")
 SCALER_PATH = os.path.join(PRETRAINED_DIR, "scaler_params.json")
 CONFIG_PATH = os.path.join(PRETRAINED_DIR, "model_config.json")
 CITIES_INDEX_PATH = os.path.join(PRETRAINED_DIR, "training_cities.json")
+
+
+def resolve_pretrained_file(filename: str) -> str:
+    primary = os.path.join(PRETRAINED_DIR, filename)
+    if os.path.exists(primary):
+        return primary
+    baked = os.path.join(PRETRAINED_BAKED_DIR, filename)
+    if os.path.exists(baked):
+        return baked
+    return primary
 
 # Training hyperparams for new-city adaptation
 NEW_CITY_EPOCHS = 20    # more epochs than the 10-epoch fine-tune in model.py
@@ -52,8 +66,7 @@ NEW_CITY_DATA_DAYS = 365  # 1 full year of history for the new city
 def get_dynamic_model_config():
     hidden_dim = 128
     num_layers = 3
-    
-    import torch
+
     if torch.cuda.is_available():
         try:
             free_mem, total_mem = torch.cuda.mem_get_info(0)
@@ -191,19 +204,23 @@ def retrain_for_new_city(lat: float, lon: float) -> None:
     print(
         f"\n[train_city] ===== Retraining for new city lat={lat}, lon={lon} =====")
 
+    os.makedirs(PRETRAINED_DIR, exist_ok=True)
+
     # ---- 1. Load config ------------------------------------------
-    if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH) as f:
+    config_src = resolve_pretrained_file("model_config.json")
+    if os.path.exists(config_src):
+        with open(config_src, "r", encoding="utf-8") as f:
             cfg = json.load(f)
     else:
         cfg = dict(_DEFAULT_CONFIG)
         print("[train_city] Warning: model_config.json not found — using defaults.")
 
-    if not os.path.exists(SCALER_PATH):
+    scaler_src = resolve_pretrained_file("scaler_params.json")
+    if not os.path.exists(scaler_src):
         print("[train_city] ERROR: scaler_params.json not found — cannot scale data.")
         sys.exit(1)
 
-    with open(SCALER_PATH) as f:
+    with open(scaler_src, "r", encoding="utf-8") as f:
         scaler = json.load(f)
 
     # ---- 2. Download new city data --------------------------------
@@ -220,7 +237,15 @@ def retrain_for_new_city(lat: float, lon: float) -> None:
     os.makedirs(models_dir, exist_ok=True)
     city_file_path = os.path.join(
         models_dir, f"data_{round(lat, 2)}_{round(lon, 2)}_365.csv")
-    df.to_csv(city_file_path, index=False)
+    fd, tmp_csv = tempfile.mkstemp(dir=models_dir, suffix=".tmp", prefix="city365_")
+    os.close(fd)
+    try:
+        df.to_csv(tmp_csv, index=False)
+        os.replace(tmp_csv, city_file_path)
+    except Exception:
+        if os.path.exists(tmp_csv):
+            os.remove(tmp_csv)
+        raise
     print(
         f"[train_city] Saved downloaded 365-day city data with dates to: {city_file_path}")
 
@@ -318,9 +343,10 @@ def retrain_for_new_city(lat: float, lon: float) -> None:
         dropout=cfg["dropout"],
     )
 
-    if os.path.exists(MODEL_PATH):
+    model_src = resolve_pretrained_file("global_weather_model.pth")
+    if os.path.exists(model_src):
         model.load_state_dict(
-            torch.load(MODEL_PATH, map_location="cpu", weights_only=True)
+            torch.load(model_src, map_location="cpu", weights_only=True)
         )
         print("[train_city] Loaded existing global model weights.")
     else:
@@ -355,23 +381,44 @@ def retrain_for_new_city(lat: float, lon: float) -> None:
         )
         if epoch_loss < best_loss:
             best_loss = epoch_loss
-            # Save updated weights immediately (atomic on success)
-            torch.save(model.state_dict(), MODEL_PATH)
+            # Atomic write so readers never observe a half-written checkpoint
+            fd, tmp_model = tempfile.mkstemp(dir=PRETRAINED_DIR, suffix=".tmp", prefix="global_model_")
+            os.close(fd)
+            try:
+                torch.save(model.state_dict(), tmp_model)
+                os.replace(tmp_model, MODEL_PATH)
+            except Exception:
+                if os.path.exists(tmp_model):
+                    os.remove(tmp_model)
+                raise
 
     print(f"\n[train_city] Best loss: {best_loss:.6f}")
     print(f"[train_city] Updated model saved → {MODEL_PATH}")
 
     # ---- 7. Register new city in training_cities.json -------------
     coords = []
-    if os.path.exists(CITIES_INDEX_PATH):
-        with open(CITIES_INDEX_PATH) as f:
+    cities_src = resolve_pretrained_file("training_cities.json")
+    if os.path.exists(cities_src):
+        with open(cities_src, "r", encoding="utf-8") as f:
             coords = json.load(f)
 
     new_entry = {"lat": round(lat, 4), "lon": round(lon, 4)}
-    if new_entry not in coords:
+    already_present = any(
+        abs(c.get("lat", 999) - new_entry["lat"]) < 1e-4
+        and abs(c.get("lon", 999) - new_entry["lon"]) < 1e-4
+        for c in coords
+    )
+    if not already_present:
         coords.append(new_entry)
-        with open(CITIES_INDEX_PATH, "w") as f:
-            json.dump(coords, f)
+        fd, tmp_cities = tempfile.mkstemp(dir=PRETRAINED_DIR, suffix=".tmp", prefix="cities_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(coords, f)
+            os.replace(tmp_cities, CITIES_INDEX_PATH)
+        except Exception:
+            if os.path.exists(tmp_cities):
+                os.remove(tmp_cities)
+            raise
         print(
             f"[train_city] City registered in training_cities.json ({len(coords)} total).")
     else:
@@ -385,7 +432,6 @@ def retrain_for_new_city(lat: float, lon: float) -> None:
 # ------------------------------------------------------------------ #
 
 if __name__ == "__main__":
-    import argparse
     parser = argparse.ArgumentParser(
         description="Retrain global model for a single new city (CPU, runs in container)"
     )

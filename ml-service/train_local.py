@@ -1,13 +1,17 @@
-from datetime import timedelta
-from datetime import datetime
-from threading import Lock
+import bisect
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import subprocess
-import platform
-import time
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import glob
 import json
-import sys
 import os
+import platform
+import random
+import subprocess
+import sys
+import tempfile
+from threading import Lock
+import time
 import zipfile
 
 # Prevent UTF-8 printing crash on Windows
@@ -39,7 +43,6 @@ except ImportError:
             "requests",
             "pandas",
             "numpy",
-            "scikit-learn"
         ]
 
         for lib in libs:
@@ -199,7 +202,7 @@ def download_worldcities_dataset():
 
     zip_path = os.path.join(BASE_DIR, "worldcities.zip")
 
-    response = requests.get(zip_url, stream=True)
+    response = requests.get(zip_url, stream=True, timeout=60)
 
     response.raise_for_status()
 
@@ -303,8 +306,60 @@ session.mount("https://", adapter)
 # ============================================================
 
 
+MAX_429_BACKOFF_SECONDS = 300.0
+BASE_429_BACKOFF_SECONDS = 5.0
+
+
+def _compute_retry_after(response, attempt: int) -> float:
+    """Respect Retry-After header when present; otherwise use capped exponential backoff with jitter."""
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return max(1.0, min(float(retry_after), MAX_429_BACKOFF_SECONDS))
+        except ValueError:
+            try:
+                retry_dt = parsedate_to_datetime(retry_after)
+                if retry_dt.tzinfo is None:
+                    retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+                delta = (retry_dt - datetime.now(timezone.utc)).total_seconds()
+                return max(1.0, min(delta, MAX_429_BACKOFF_SECONDS))
+            except Exception:
+                pass
+    exp_delay = BASE_429_BACKOFF_SECONDS * (2 ** attempt)
+    jitter = random.uniform(0.0, 2.0)
+    return min(MAX_429_BACKOFF_SECONDS, exp_delay + jitter)
+
+
+def _atomic_write_json(path: str, payload, indent=None) -> None:
+    target_dir = os.path.dirname(path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp", prefix="train_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=indent)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def _atomic_torch_save(state_dict, path: str) -> None:
+    target_dir = os.path.dirname(path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp", prefix="ckpt_")
+    os.close(fd)
+    try:
+        torch.save(state_dict, tmp_path)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
 # ============================================================
-# Meteostat Downloader
+# Open-Meteo Archive Downloader
 # ============================================================
 
 
@@ -387,9 +442,11 @@ def scrape_daily_data(city):
                 last_request_time[0] = time.time()
 
             if response.status_code == 429:
-                sleep_time = 3600
+                sleep_time = _compute_retry_after(response, attempt)
                 print(
-                    f"[RATE_LIMIT] 429 for {safe_str(city['name'])}. Waiting for 1 hour (3600s) before retrying...")
+                    f"[RATE_LIMIT] 429 for {safe_str(city['name'])}. "
+                    f"Backoff {sleep_time:.1f}s (attempt {attempt + 1}/{max_retries})..."
+                )
                 time.sleep(sleep_time)
                 continue
             else:
@@ -428,10 +485,15 @@ def scrape_daily_data(city):
             .dropna()
         )
 
-        df.to_csv(
-            cache_file,
-            index=False
-        )
+        fd_csv, tmp_csv = tempfile.mkstemp(dir=CACHE_DIR, suffix=".tmp", prefix="cache_")
+        os.close(fd_csv)
+        try:
+            df.to_csv(tmp_csv, index=False)
+            os.replace(tmp_csv, cache_file)
+        except Exception:
+            if os.path.exists(tmp_csv):
+                os.remove(tmp_csv)
+            raise
 
         print(
             f"[SUCCESS] "
@@ -455,96 +517,48 @@ def scrape_daily_data(city):
 
 
 class WeatherDataset(Dataset):
+    """
+    Memory-efficient lazy sliding-window dataset.
+    Stores one contiguous float32 array per city and slices (x, y) windows
+    on demand in __getitem__ instead of eagerly duplicating every window in RAM.
+    """
 
     def __init__(
         self,
         city_dfs,
         scaler_params,
         seq_len=30,
-        pred_len=7
+        pred_len=7,
+        output_dim=12,
+        label="dataset",
     ):
+        self.seq_len = seq_len
+        self.pred_len = pred_len
+        self.output_dim = output_dim
+        self.arrays = []
+        self.cumulative_windows = []
+        total_windows = 0
 
-        self.samples = []
-
-        print("Building training sequences...")
+        print(f"Indexing {label} sequences lazily...")
 
         for df in city_dfs:
-
             try:
+                if len(df) < seq_len + pred_len:
+                    continue
 
-                temp_scaled = (
-                    (df["temp_mean"] -
-                     scaler_params["temp_mean"])
-                    / scaler_params["temp_std"]
-                )
+                temp_scaled = (df["temp_mean"].values - scaler_params["temp_mean"]) / scaler_params["temp_std"]
+                temp_max_scaled = (df["temp_max"].values - scaler_params["temp_max"]) / scaler_params["temp_max_std"]
+                temp_min_scaled = (df["temp_min"].values - scaler_params["temp_min"]) / scaler_params["temp_min_std"]
+                hum_scaled = (df["humidity_mean"].values - scaler_params["humidity_mean"]) / scaler_params["humidity_std"]
+                prec_scaled = (df["precipitation"].values - scaler_params["precipitation_mean"]) / scaler_params["precipitation_std"]
+                wind_scaled = (df["wind_speed"].values - scaler_params["wind_speed"]) / scaler_params["wind_speed_std"]
+                rad_scaled = (df["shortwave_radiation"].values - scaler_params["shortwave_radiation"]) / scaler_params["shortwave_radiation_std"]
+                dew_point_scaled = (df["dew_point"].values - scaler_params["dew_point"]) / scaler_params["dew_point_std"]
+                snowfall_scaled = (df["snowfall"].values - scaler_params["snowfall"]) / scaler_params["snowfall_std"]
+                wind_gusts_scaled = (df["wind_gusts"].values - scaler_params["wind_gusts"]) / scaler_params["wind_gusts_std"]
+                soil_temp_scaled = (df["soil_temp"].values - scaler_params["soil_temp"]) / scaler_params["soil_temp_std"]
+                soil_moisture_scaled = (df["soil_moisture"].values - scaler_params["soil_moisture"]) / scaler_params["soil_moisture_std"]
 
-                temp_max_scaled = (
-                    (df["temp_max"] -
-                     scaler_params["temp_max"])
-                    / scaler_params["temp_max_std"]
-                )
-
-                temp_min_scaled = (
-                    (df["temp_min"] -
-                     scaler_params["temp_min"])
-                    / scaler_params["temp_min_std"]
-                )
-
-                hum_scaled = (
-                    (df["humidity_mean"] -
-                     scaler_params["humidity_mean"])
-                    / scaler_params["humidity_std"]
-                )
-
-                prec_scaled = (
-                    (df["precipitation"] -
-                     scaler_params["precipitation_mean"])
-                    / scaler_params["precipitation_std"]
-                )
-
-                wind_scaled = (
-                    (df["wind_speed"] -
-                     scaler_params["wind_speed"])
-                    / scaler_params["wind_speed_std"]
-                )
-
-                rad_scaled = (
-                    (df["shortwave_radiation"] -
-                     scaler_params["shortwave_radiation"])
-                    / scaler_params["shortwave_radiation_std"]
-                )
-
-                dew_point_scaled = (
-                    (df["dew_point"] -
-                     scaler_params["dew_point"])
-                    / scaler_params["dew_point_std"]
-                )
-
-                snowfall_scaled = (
-                    (df["snowfall"] -
-                     scaler_params["snowfall"])
-                    / scaler_params["snowfall_std"]
-                )
-
-                wind_gusts_scaled = (
-                    (df["wind_gusts"] -
-                     scaler_params["wind_gusts"])
-                    / scaler_params["wind_gusts_std"]
-                )
-
-                soil_temp_scaled = (
-                    (df["soil_temp"] -
-                     scaler_params["soil_temp"])
-                    / scaler_params["soil_temp_std"]
-                )
-
-                soil_moisture_scaled = (
-                    (df["soil_moisture"] -
-                     scaler_params["soil_moisture"])
-                    / scaler_params["soil_moisture_std"]
-                )
-
-                # Extract separate date features and focus on month
                 dates = pd.to_datetime(df["date"])
                 year = dates.dt.year.values
                 month = dates.dt.month.values
@@ -557,69 +571,58 @@ class WeatherDataset(Dataset):
                 sin_month = np.sin(2 * np.pi * month / 12.0)
                 cos_month = np.cos(2 * np.pi * month / 12.0)
 
-                scaled_data = np.stack(
-                    [
-                        temp_scaled,
-                        temp_max_scaled,
-                        temp_min_scaled,
-                        hum_scaled,
-                        prec_scaled,
-                        wind_scaled,
-                        rad_scaled,
-                        dew_point_scaled,
-                        snowfall_scaled,
-                        wind_gusts_scaled,
-                        soil_temp_scaled,
-                        soil_moisture_scaled,
-                        year_scaled,
-                        month_scaled,
-                        day_scaled,
-                        sin_month,
-                        cos_month
-                    ],
-                    axis=1
+                scaled_data = np.ascontiguousarray(
+                    np.stack(
+                        [
+                            temp_scaled,
+                            temp_max_scaled,
+                            temp_min_scaled,
+                            hum_scaled,
+                            prec_scaled,
+                            wind_scaled,
+                            rad_scaled,
+                            dew_point_scaled,
+                            snowfall_scaled,
+                            wind_gusts_scaled,
+                            soil_temp_scaled,
+                            soil_moisture_scaled,
+                            year_scaled,
+                            month_scaled,
+                            day_scaled,
+                            sin_month,
+                            cos_month,
+                        ],
+                        axis=1,
+                    ),
+                    dtype=np.float32,
                 )
 
-                for i in range(
-                    len(scaled_data)
-                    - seq_len
-                    - pred_len
-                    + 1
-                ):
-
-                    x = scaled_data[
-                        i: i + seq_len
-                    ]
-
-                    # Predict all 12 weather outcomes
-                    y = scaled_data[
-                        i + seq_len:
-                        i + seq_len + pred_len,
-                        :12
-                    ]
-
-                    self.samples.append((
-                        torch.tensor(
-                            x,
-                            dtype=torch.float32
-                        ),
-
-                        torch.tensor(
-                            y,
-                            dtype=torch.float32
-                        )
-                    ))
-
+                n_windows = len(scaled_data) - seq_len - pred_len + 1
+                if n_windows > 0:
+                    self.arrays.append(scaled_data)
+                    total_windows += n_windows
+                    self.cumulative_windows.append(total_windows)
             except Exception as e:
                 print(f"Dataset build error: {e}")
 
-        print(f"Total sequences: {len(self.samples):,}")
+        self.total_windows = total_windows
+        print(f"Total {label} sequences: {self.total_windows:,} (across {len(self.arrays)} series)")
 
     def __len__(self):
-        return len(self.samples)
+        return self.total_windows
 
     def __getitem__(self, idx):
-        return self.samples[idx]
+        if idx < 0:
+            idx += self.total_windows
+        if idx < 0 or idx >= self.total_windows:
+            raise IndexError(idx)
+        city_idx = bisect.bisect_right(self.cumulative_windows, idx)
+        prev_total = self.cumulative_windows[city_idx - 1] if city_idx > 0 else 0
+        offset = idx - prev_total
+        arr = self.arrays[city_idx]
+        x = arr[offset: offset + self.seq_len]
+        y = arr[offset + self.seq_len: offset + self.seq_len + self.pred_len, :self.output_dim]
+        return torch.from_numpy(x.copy()), torch.from_numpy(y.copy())
 
 # ============================================================
 # 8. LSTM Model
@@ -692,9 +695,8 @@ def main():
     )
 
     # Force line-buffered stdout so every print() appears immediately
-    # in the terminal (Python buffers stdout when not attached to a TTY).
-    import sys
-    sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
 
     print(f"\n{'='*60}")
     print(f"  Training device : {device}")
@@ -765,7 +767,6 @@ def main():
                 print(f"Error loading cached city {city['name']}: {e}")
 
     # 2. Load .hist files to supplement training with evaluation locations
-    import glob
     hist_files = glob.glob(os.path.join(CACHE_DIR, "*.hist"))
     for hist_file in hist_files:
         basename = os.path.basename(hist_file)
@@ -857,169 +858,124 @@ def main():
     )
 
     # --------------------------------------------------------
-    # Combine Data
+    # Chronological Train / Validation Split (per city, no future leakage)
     # --------------------------------------------------------
 
-    full_df = pd.concat(
-        all_dfs,
-        ignore_index=True
-    )
+    seq_len = MODEL_CONFIG["seq_len"]
+    pred_len = MODEL_CONFIG["output_len"]
+    min_series_len = seq_len + pred_len
+
+    train_dfs = []
+    val_dfs = []
+    for df in all_dfs:
+        df_sorted = df.sort_values("date").reset_index(drop=True)
+        n_rows = len(df_sorted)
+        if n_rows < min_series_len:
+            continue
+        split_idx = int(n_rows * 0.8)
+        # Ensure both train and val have enough rows for at least one window;
+        # prepend seq_len lookback days to val so its first target starts at split_idx.
+        if split_idx >= min_series_len and (n_rows - split_idx) >= pred_len:
+            train_dfs.append(df_sorted.iloc[:split_idx].reset_index(drop=True))
+            val_start = max(0, split_idx - seq_len)
+            val_dfs.append(df_sorted.iloc[val_start:].reset_index(drop=True))
+        else:
+            train_dfs.append(df_sorted)
+
+    if not train_dfs:
+        print("[FAIL] Not enough historical rows to build training windows.")
+        return
 
     # --------------------------------------------------------
-    # Compute Scaler Parameters
+    # Compute Scaler Parameters from Training Split ONLY (prevents data leakage)
     # --------------------------------------------------------
+
+    full_train_df = pd.concat(train_dfs, ignore_index=True)
+
+    def _safe_std(series) -> float:
+        val = float(series.std())
+        return val if np.isfinite(val) and val > 1e-8 else 1.0
 
     scaler_params = {
-
-        "temp_mean":
-            float(full_df["temp_mean"].mean()),
-
-        "temp_std":
-            float(full_df["temp_mean"].std()),
-
-        "temp_max":
-            float(full_df["temp_max"].mean()),
-
-        "temp_max_std":
-            float(full_df["temp_max"].std()),
-
-        "temp_min":
-            float(full_df["temp_min"].mean()),
-
-        "temp_min_std":
-            float(full_df["temp_min"].std()),
-
-        "humidity_mean":
-            float(full_df["humidity_mean"].mean()),
-
-        "humidity_std":
-            float(full_df["humidity_mean"].std()),
-
-        "precipitation_mean":
-            float(full_df["precipitation"].mean()),
-
-        "precipitation_std":
-            float(full_df["precipitation"].std()),
-
-        "wind_speed":
-            float(full_df["wind_speed"].mean()),
-
-        "wind_speed_std":
-            float(full_df["wind_speed"].std()),
-
-        "shortwave_radiation":
-            float(full_df["shortwave_radiation"].mean()),
-
-        "shortwave_radiation_std":
-            float(full_df["shortwave_radiation"].std()),
-
-        "dew_point":
-            float(full_df["dew_point"].mean()),
-
-        "dew_point_std":
-            float(full_df["dew_point"].std() or 1.0),
-
-        "snowfall":
-            float(full_df["snowfall"].mean()),
-
-        "snowfall_std":
-            float(full_df["snowfall"].std() or 1.0),
-
-        "wind_gusts":
-            float(full_df["wind_gusts"].mean()),
-
-        "wind_gusts_std":
-            float(full_df["wind_gusts"].std() or 1.0),
-
-        "soil_temp":
-            float(full_df["soil_temp"].mean()),
-
-        "soil_temp_std":
-            float(full_df["soil_temp"].std() or 1.0),
-
-        "soil_moisture":
-            float(full_df["soil_moisture"].mean()),
-
-        "soil_moisture_std":
-            float(full_df["soil_moisture"].std() or 1.0)
+        "temp_mean": float(full_train_df["temp_mean"].mean()),
+        "temp_std": _safe_std(full_train_df["temp_mean"]),
+        "temp_max": float(full_train_df["temp_max"].mean()),
+        "temp_max_std": _safe_std(full_train_df["temp_max"]),
+        "temp_min": float(full_train_df["temp_min"].mean()),
+        "temp_min_std": _safe_std(full_train_df["temp_min"]),
+        "humidity_mean": float(full_train_df["humidity_mean"].mean()),
+        "humidity_std": _safe_std(full_train_df["humidity_mean"]),
+        "precipitation_mean": float(full_train_df["precipitation"].mean()),
+        "precipitation_std": _safe_std(full_train_df["precipitation"]),
+        "wind_speed": float(full_train_df["wind_speed"].mean()),
+        "wind_speed_std": _safe_std(full_train_df["wind_speed"]),
+        "shortwave_radiation": float(full_train_df["shortwave_radiation"].mean()),
+        "shortwave_radiation_std": _safe_std(full_train_df["shortwave_radiation"]),
+        "dew_point": float(full_train_df["dew_point"].mean()),
+        "dew_point_std": _safe_std(full_train_df["dew_point"]),
+        "snowfall": float(full_train_df["snowfall"].mean()),
+        "snowfall_std": _safe_std(full_train_df["snowfall"]),
+        "wind_gusts": float(full_train_df["wind_gusts"].mean()),
+        "wind_gusts_std": _safe_std(full_train_df["wind_gusts"]),
+        "soil_temp": float(full_train_df["soil_temp"].mean()),
+        "soil_temp_std": _safe_std(full_train_df["soil_temp"]),
+        "soil_moisture": float(full_train_df["soil_moisture"].mean()),
+        "soil_moisture_std": _safe_std(full_train_df["soil_moisture"]),
     }
 
-    scaler_path = os.path.join(
-        PRETRAINED_DIR,
-        "scaler_params.json"
-    )
-
-    with open(scaler_path, "w") as f:
-        json.dump(
-            scaler_params,
-            f,
-            indent=4
-        )
-
-    print(
-        f"Scaler parameters saved:\n"
-        f"{scaler_path}"
-    )
+    scaler_path = os.path.join(PRETRAINED_DIR, "scaler_params.json")
+    _atomic_write_json(scaler_path, scaler_params, indent=4)
+    print(f"Scaler parameters saved:\n{scaler_path}")
 
     # --------------------------------------------------------
     # Save model_config.json — consumed by model.py so the
     # service always instantiates the exact same architecture.
     # --------------------------------------------------------
 
-    config_path = os.path.join(
-        PRETRAINED_DIR,
-        "model_config.json"
-    )
-
-    with open(config_path, "w") as f:
-        json.dump(MODEL_CONFIG, f, indent=4)
-
+    config_path = os.path.join(PRETRAINED_DIR, "model_config.json")
+    _atomic_write_json(config_path, MODEL_CONFIG, indent=4)
     print(f"Model config saved: {config_path}")
 
     # --------------------------------------------------------
     # Save training cities index (used by model.py for new-city detection)
     # --------------------------------------------------------
 
-    cities_index_path = os.path.join(
-        PRETRAINED_DIR,
-        "training_cities.json"
-    )
-
+    cities_index_path = os.path.join(PRETRAINED_DIR, "training_cities.json")
     cities_index = [
         {"name": c["name"], "lat": c["lat"], "lon": c["lon"]}
         for c in CITIES
     ]
-
-    with open(cities_index_path, "w") as f:
-        json.dump(cities_index, f)
-
+    _atomic_write_json(cities_index_path, cities_index)
     print(f"Training cities index saved: {cities_index_path}")
 
     # --------------------------------------------------------
-    # Build Dataset
+    # Build Lazy Train & Validation Datasets
     # --------------------------------------------------------
 
-    dataset = WeatherDataset(
-        city_dfs=all_dfs,
+    train_dataset = WeatherDataset(
+        city_dfs=train_dfs,
         scaler_params=scaler_params,
-        seq_len=MODEL_CONFIG["seq_len"],
-        pred_len=MODEL_CONFIG["output_len"]
+        seq_len=seq_len,
+        pred_len=pred_len,
+        output_dim=MODEL_CONFIG["output_dim"],
+        label="train",
     )
+    val_dataset = WeatherDataset(
+        city_dfs=val_dfs,
+        scaler_params=scaler_params,
+        seq_len=seq_len,
+        pred_len=pred_len,
+        output_dim=MODEL_CONFIG["output_dim"],
+        label="validation",
+    )
+
+    if len(train_dataset) == 0:
+        print("[FAIL] Zero training sequences generated.")
+        return
 
     print(f"\nTraining on device: {device}")
 
-    # --------------------------------------------------------
-    # DataLoader
-    # On Windows, DataLoader workers use 'spawn' and must
-    # pickle the entire dataset to send to each worker.
-    # With 427k+ samples this causes a silent hang/deadlock.
-    # With batch_size ~16k there are only ~26 batches/epoch —
-    # a single CPU thread keeps the GPU fully fed at this scale,
-    # so num_workers=0 is both safe and fast enough here.
-    # On Linux (container / K8s), workers are useful.
-    # --------------------------------------------------------
-
-    num_workers = 0 if platform.system() == "Windows" else max(1, os.cpu_count() // 4)
+    num_workers = 0 if platform.system() == "Windows" else max(1, (os.cpu_count() or 4) // 4)
 
     # --------------------------------------------------------
     # Auto batch size — target ~60% of available VRAM.
@@ -1116,8 +1072,8 @@ def main():
         batch_size = 128
         print(f"  Batch size (CPU): {batch_size}")
 
-    dataloader = DataLoader(
-        dataset,
+    train_loader = DataLoader(
+        train_dataset,
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
@@ -1126,11 +1082,32 @@ def main():
         prefetch_factor=(4 if num_workers > 0 else None),
     )
 
+    val_loader = (
+        DataLoader(
+            val_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=(device.type == "cuda"),
+            persistent_workers=(num_workers > 0),
+            prefetch_factor=(4 if num_workers > 0 else None),
+        )
+        if len(val_dataset) > 0
+        else None
+    )
+
     # --------------------------------------------------------
     # Model
     # --------------------------------------------------------
 
-    model = WeatherLSTM().to(device)
+    model = WeatherLSTM(
+        input_dim=MODEL_CONFIG["input_dim"],
+        hidden_dim=MODEL_CONFIG["hidden_dim"],
+        num_layers=MODEL_CONFIG["num_layers"],
+        output_len=MODEL_CONFIG["output_len"],
+        output_dim=MODEL_CONFIG["output_dim"],
+        dropout=MODEL_CONFIG["dropout"],
+    ).to(device)
 
     criterion = nn.MSELoss()
 
@@ -1139,8 +1116,7 @@ def main():
         lr=0.001
     )
 
-    # LR scheduler — halve LR after 5 epochs without improvement
-    # verbose=True is deprecated since PyTorch 2.2; use get_last_lr() manually.
+    # LR scheduler — halve LR after 5 epochs without validation improvement
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
         optimizer,
         mode="min",
@@ -1156,193 +1132,131 @@ def main():
     amp_scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     # --------------------------------------------------------
-    # Early stopping configuration
+    # Early stopping configuration (evaluated on validation loss)
     # --------------------------------------------------------
 
     early_stop_patience = 5
-
     min_improvement = 0.0025
-    max_allowed_increase = 0.025
-
     epochs_without_improvement = 0
 
-    previous_loss = None
-
     # --------------------------------------------------------
-    # Training
+    # Training & Validation Loop
     # --------------------------------------------------------
 
     epochs = 50
 
     print("\nStarting training...\n")
 
-    model.train()
-
-    best_loss = float("inf")
-    model_path = os.path.join(
-        PRETRAINED_DIR,
-        "global_weather_model.pth"
-    )
+    best_val_loss = float("inf")
+    model_path = os.path.join(PRETRAINED_DIR, "global_weather_model.pth")
 
     for epoch in range(epochs):
-
-        epoch_loss = 0.0
-
+        model.train()
+        train_loss = 0.0
         start_time = time.time()
 
-        for batch_X, batch_y in dataloader:
-
+        for batch_X, batch_y in train_loader:
             batch_X = batch_X.to(device, non_blocking=True)
-
             batch_y = batch_y.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
 
             with torch.amp.autocast("cuda", enabled=use_amp):
-
                 outputs = model(batch_X)
-
-                loss = criterion(
-                    outputs,
-                    batch_y
-                )
+                loss = criterion(outputs, batch_y)
 
             amp_scaler.scale(loss).backward()
-
             amp_scaler.step(optimizer)
-
             amp_scaler.update()
 
-            epoch_loss += (
-                loss.item()
-                * batch_X.size(0)
-            )
+            train_loss += loss.item() * batch_X.size(0)
 
-        epoch_loss /= len(dataset)
+        train_loss /= len(train_dataset)
+
+        # Evaluate on chronological validation split
+        if val_loader is not None:
+            model.eval()
+            val_loss = 0.0
+            with torch.no_grad():
+                for val_X, val_y in val_loader:
+                    val_X = val_X.to(device, non_blocking=True)
+                    val_y = val_y.to(device, non_blocking=True)
+                    with torch.amp.autocast("cuda", enabled=use_amp):
+                        val_outputs = model(val_X)
+                        v_loss = criterion(val_outputs, val_y)
+                    val_loss += v_loss.item() * val_X.size(0)
+            val_loss /= len(val_dataset)
+        else:
+            val_loss = train_loss
 
         elapsed = time.time() - start_time
-
         lr_now = optimizer.param_groups[0]["lr"]
 
         print(
-            f"Epoch "
-            f"[{epoch+1}/{epochs}] | "
-            f"Loss: {epoch_loss:.6f} | "
+            f"Epoch [{epoch + 1}/{epochs}] | "
+            f"Train Loss: {train_loss:.6f} | "
+            f"Val Loss: {val_loss:.6f} | "
             f"LR: {lr_now:.2e} | "
             f"Time: {elapsed:.2f}s",
-            flush=True
+            flush=True,
         )
 
-        # ----------------------------------------------------
-        # Early stopping logic
-        # ----------------------------------------------------
+        # Save best model weights based on validation loss
+        if val_loss < best_val_loss - min_improvement:
+            best_val_loss = val_loss
+            epochs_without_improvement = 0
+            _atomic_torch_save(model.state_dict(), model_path)
+            print(f"  [OK] Best model saved (val_loss={best_val_loss:.6f})")
+        else:
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                _atomic_torch_save(model.state_dict(), model_path)
+                print(f"  [OK] Best model saved (minor val_loss improvement={best_val_loss:.6f})")
+            epochs_without_improvement += 1
+            print(
+                f"  * Validation improvement < {min_improvement} "
+                f"| patience {epochs_without_improvement}/{early_stop_patience}"
+            )
 
-        if previous_loss is not None:
-
-            loss_delta = previous_loss - epoch_loss
-
-            # Good improvement
-            if loss_delta >= min_improvement:
-
-                epochs_without_improvement = 0
-
-            # Loss increased significantly
-            elif epoch_loss > previous_loss + max_allowed_increase:
-
-                epochs_without_improvement += 1
-
-                print(
-                    f"  [WARN] Significant loss increase detected "
-                    f"(+{epoch_loss - previous_loss:.6f}) "
-                    f"| patience "
-                    f"{epochs_without_improvement}/"
-                    f"{early_stop_patience}"
-                )
-
-            # Tiny improvement / plateau
-            else:
-
-                epochs_without_improvement += 1
-
-                print(
-                    f"  * No meaningful improvement "
-                    f"(|Delta| < {min_improvement}) "
-                    f"| patience "
-                    f"{epochs_without_improvement}/"
-                    f"{early_stop_patience}"
-                )
-
-            # Trigger early stopping
-            if epochs_without_improvement >= early_stop_patience:
-
-                print("\n====================================")
-                print("Early stopping triggered")
-                print("====================================")
-
-                break
-
-        previous_loss = epoch_loss
-
-        # Step LR scheduler — detect and log LR changes manually
+        # Step LR scheduler on validation loss
         lr_before = optimizer.param_groups[0]["lr"]
-        scheduler.step(epoch_loss)
+        scheduler.step(val_loss)
         lr_after = optimizer.param_groups[0]["lr"]
         if lr_after < lr_before:
             print(f"  [LR] reduced: {lr_before:.2e} -> {lr_after:.2e}")
 
-        # Save best model weights
-        if epoch_loss < best_loss:
-            best_loss = epoch_loss
-            torch.save(model.state_dict(), model_path)
-            print(f"  [OK] Best model saved (loss={best_loss:.6f})")
-
-        # ----------------------------------------------------
-        # Save checkpoint every 5 epochs
-        # ----------------------------------------------------
-
+        # Periodic checkpoint every 5 epochs
         if (epoch + 1) % 5 == 0:
-
             checkpoint_path = os.path.join(
                 PRETRAINED_DIR,
-                f"checkpoint_epoch_{epoch+1}.pth"
+                f"checkpoint_epoch_{epoch + 1}.pth",
             )
+            _atomic_torch_save(model.state_dict(), checkpoint_path)
+            print(f"Checkpoint saved:\n{checkpoint_path}")
 
-            torch.save(
-                model.state_dict(),
-                checkpoint_path
-            )
-
-            print(
-                f"Checkpoint saved:\n"
-                f"{checkpoint_path}"
-            )
-
-            # VRAM utilisation report
             if device.type == "cuda":
                 alloc = torch.cuda.memory_allocated(0) / 1024**3
                 peak = torch.cuda.max_memory_allocated(0) / 1024**3
-
-                print(
-                    f"Allocated: {alloc:.2f} GB | "
-                    f"Peak: {peak:.2f} GB"
-                )
                 reserv = torch.cuda.memory_reserved(0) / 1024**3
-                total = torch.cuda.get_device_properties(
-                    0).total_memory / 1024**3
+                total = torch.cuda.get_device_properties(0).total_memory / 1024**3
                 print(
-                    f"  GPU VRAM — allocated: {alloc:.2f} GB | "
-                    f"reserved: {reserv:.2f} GB | "
-                    f"total: {total:.1f} GB  "
-                    f"({reserv/total*100:.0f}% utilised)"
+                    f"  GPU VRAM — allocated: {alloc:.2f} GB | peak: {peak:.2f} GB | "
+                    f"reserved: {reserv:.2f} GB / {total:.1f} GB ({reserv / total * 100:.0f}%)"
                 )
+
+        if epochs_without_improvement >= early_stop_patience:
+            print("\n====================================")
+            print("Early stopping triggered (validation loss plateau)")
+            print("====================================")
+            break
 
     print("\n====================================")
     print("Training Complete")
     print("====================================")
-    print(f"Best loss  : {best_loss:.6f}")
-    print(f"Model      : {model_path}")
-    print(f"Config     : {config_path}")
-    print(f"Scaler     : {scaler_path}")
+    print(f"Best val loss : {best_val_loss:.6f}")
+    print(f"Model         : {model_path}")
+    print(f"Config        : {config_path}")
+    print(f"Scaler        : {scaler_path}")
 
 # ============================================================
 # 10. Run
