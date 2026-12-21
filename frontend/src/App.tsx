@@ -73,8 +73,8 @@ function App() {
       }
       const response = await fetch(url);
       if (!response.ok) {
-        const errData = await response.json();
-        throw new Error(errData.error || 'Failed to fetch weather data');
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || `Failed to fetch weather data (HTTP ${response.status})`);
       }
       const data = await response.json();
       setWeatherData(data);

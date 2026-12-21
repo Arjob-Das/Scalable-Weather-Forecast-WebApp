@@ -1179,9 +1179,11 @@ def background_crawler():
                     if current_task_interrupt.is_set() or len(triggered_tasks) > 0 or time.time() - get_last_activity() <= 60:
                         break
 
-                    city_name = city_info["name"]
-                    lat = city_info["lat"]
-                    lon = city_info["lon"]
+                    lat = city_info.get("lat")
+                    lon = city_info.get("lon")
+                    if lat is None or lon is None:
+                        continue
+                    city_name = city_info.get("name") or f"City_{round(lat, 2)}_{round(lon, 2)}"
 
                     # Fast skip check
                     if is_city_ml_fetched_recently(lat, lon, ttl_hours=24.0):
