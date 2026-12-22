@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 #  Scalable Weather App - Local Kubernetes Deploy Script
 #  Target: Docker Desktop Kubernetes (Windows)
 #
