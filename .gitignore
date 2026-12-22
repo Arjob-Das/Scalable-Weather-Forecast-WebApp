@@ -28,6 +28,8 @@ replay_pid*
 .env
 .env.*
 !.env.example
+k8s/secrets.yaml
+k8s/*secret*.yaml
 
 # Maven build directories
 **/target/
@@ -50,7 +52,6 @@ __pycache__/
 *$py.class
 **/.pytest_cache/
 .pytest_cache/
-**/*pip_cache*/
 docker_pip_cache/
 ml-service/pip_cache/*
 !ml-service/pip_cache/.gitkeep

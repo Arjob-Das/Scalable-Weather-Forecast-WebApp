@@ -11,6 +11,8 @@ spec:
   # Single replica prevents concurrent writes to shared pretrained weights
   # during new-city adaptation (train_city.py).
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: scalable-ml-service
@@ -25,6 +27,8 @@ spec:
         - name: init-pretrained
           image: scalable-weather-app/ml-service:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
           command:
             - sh
             - -c
@@ -45,6 +49,7 @@ spec:
                 fi
               done
               trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+              rm -f "$READY_FILE"
 
               python3 - <<'PYEOF'
               import json, os, shutil, sys
@@ -58,32 +63,53 @@ spec:
                   "training_cities.json",
               ]
 
-              reseed = any(not os.path.exists(os.path.join(target, f)) for f in required)
+              reseed = any(
+                  not os.path.exists(os.path.join(target, f))
+                  or os.path.getsize(os.path.join(target, f)) == 0
+                  for f in required
+              )
               if not reseed:
                   try:
                       with open(os.path.join(baked, "model_config.json"), "r", encoding="utf-8") as fb:
                           bcfg = json.load(fb)
                       with open(os.path.join(target, "model_config.json"), "r", encoding="utf-8") as ft:
                           tcfg = json.load(ft)
-                      keys = ("input_dim", "hidden_dim", "num_layers", "output_len", "output_dim")
-                      if any(bcfg.get(k) != tcfg.get(k) for k in keys):
-                          print("Config mismatch detected; re-seeding pretrained artefacts.")
+                      with open(os.path.join(target, "scaler_params.json"), "r", encoding="utf-8") as fs:
+                          sobj = json.load(fs)
+                      with open(os.path.join(target, "training_cities.json"), "r", encoding="utf-8") as fc:
+                          cobj = json.load(fc)
+                      keys = ("input_dim", "hidden_dim", "num_layers", "output_len", "output_dim", "seq_len")
+                      if (
+                          not isinstance(sobj, dict) or not sobj
+                          or not isinstance(cobj, list) or not cobj
+                          or any(bcfg.get(k) != tcfg.get(k) for k in keys)
+                      ):
+                          print("Config mismatch or empty JSON detected; re-seeding pretrained artefacts.")
                           reseed = True
                   except Exception as exc:
-                      print(f"Could not compare configs ({exc}); re-seeding.")
+                      print(f"Could not validate configs ({exc}); re-seeding.")
                       reseed = True
 
               if reseed:
                   print("Seeding /app/pretrained from /app/pretrained_baked (atomic replace)...")
+                  missing = [f for f in required if not os.path.exists(os.path.join(baked, f)) or os.path.getsize(os.path.join(baked, f)) == 0]
+                  if missing:
+                      print(f"ERROR: Missing or empty baked artefacts: {missing}", file=sys.stderr)
+                      sys.exit(1)
                   for fname in required:
                       src = os.path.join(baked, fname)
-                      if not os.path.exists(src):
-                          print(f"WARNING: Baked artefact missing: {src}", file=sys.stderr)
-                          continue
                       tmp = os.path.join(target, f".{fname}.tmp")
                       dst = os.path.join(target, fname)
-                      shutil.copy2(src, tmp)
-                      os.replace(tmp, dst)
+                      try:
+                          shutil.copyfile(src, tmp)
+                          os.replace(tmp, dst)
+                      except Exception:
+                          if os.path.exists(tmp):
+                              try:
+                                  os.remove(tmp)
+                              except OSError:
+                                  pass
+                          raise
                   print("Pretrained artefacts seeded.")
               else:
                   print("Pretrained artefacts already present and compatible — skipping seed.")
@@ -99,6 +125,8 @@ spec:
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
+          securityContext:
+            allowPrivilegeEscalation: false
           env:
             - name: PYTHONUNBUFFERED
               value: "1"
@@ -112,20 +140,28 @@ spec:
               value: "scalable-ai-service-background"
             - name: AI_PORT
               value: "8010"
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 24
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: 8000
-            initialDelaySeconds: 10
+            initialDelaySeconds: 5
             periodSeconds: 10
-            timeoutSeconds: 5
+            timeoutSeconds: 10
           livenessProbe:
             httpGet:
               path: /health
               port: 8000
-            initialDelaySeconds: 30
-            periodSeconds: 20
-            timeoutSeconds: 5
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
           volumeMounts:
             - name: ml-models
               mountPath: /app/models
@@ -175,6 +211,8 @@ metadata:
     app: scalable-ml-service-background
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: scalable-ml-service-background
@@ -187,20 +225,26 @@ spec:
         - name: wait-pretrained
           image: scalable-weather-app/ml-service:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
           command:
             - sh
             - -c
             - |
               echo "Waiting for active ML pod to seed /app/pretrained..."
-              for i in $(seq 1 90); do
-                if [ -f /app/pretrained/.ready ] && [ -f /app/pretrained/global_weather_model.pth ]; then
+              for i in $(seq 1 60); do
+                if [ -f /app/pretrained/.ready ] \
+                  && [ -s /app/pretrained/global_weather_model.pth ] \
+                  && [ -s /app/pretrained/model_config.json ] \
+                  && [ -s /app/pretrained/scaler_params.json ] \
+                  && [ -s /app/pretrained/training_cities.json ]; then
                   echo "Pretrained artefacts ready."
                   exit 0
                 fi
                 sleep 2
               done
-              echo "Timed out waiting for /app/pretrained/.ready; falling back to baked weights."
-              exit 0
+              echo "ERROR: Timed out waiting for /app/pretrained/.ready and all required artefacts." >&2
+              exit 1
           volumeMounts:
             - name: ml-pretrained
               mountPath: /app/pretrained
@@ -211,6 +255,8 @@ spec:
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
+          securityContext:
+            allowPrivilegeEscalation: false
           env:
             - name: PYTHONUNBUFFERED
               value: "1"
@@ -224,20 +270,28 @@ spec:
               value: "scalable-ai-service-background"
             - name: AI_PORT
               value: "8010"
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 24
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: 8000
-            initialDelaySeconds: 10
+            initialDelaySeconds: 5
             periodSeconds: 10
-            timeoutSeconds: 5
+            timeoutSeconds: 10
           livenessProbe:
             httpGet:
               path: /health
               port: 8000
-            initialDelaySeconds: 30
-            periodSeconds: 20
-            timeoutSeconds: 5
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
           volumeMounts:
             - name: ml-models
               mountPath: /app/models
@@ -249,7 +303,7 @@ spec:
           resources:
             requests:
               cpu: "100m"
-              memory: "256Mi"
+              memory: "512Mi"
             limits:
               cpu: "__ML_BG_CPU_LIMIT__"
               memory: "3Gi"

@@ -16,7 +16,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements.txt .
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip && \
-    pip install torch --index-url https://download.pytorch.org/whl/cpu && \
+    pip install --no-deps "torch>=2.5.0" --index-url https://download.pytorch.org/whl/cpu && \
     pip install -r requirements.txt
 
 # Stage 2: Minimal runtime image

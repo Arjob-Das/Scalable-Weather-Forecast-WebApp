@@ -7,7 +7,7 @@ import time
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import model
@@ -124,6 +124,22 @@ def health_check():
     }
 
 
+@app.get("/ready")
+def readiness_check():
+    model_loaded = model.GLOBAL_MODEL is not None
+    scaler_loaded = model.SCALER is not None
+    ready = model_loaded and scaler_loaded
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={
+            "status": "ready" if ready else "not_ready",
+            "model_loaded": model_loaded,
+            "scaler_loaded": scaler_loaded,
+            "role": os.environ.get("ML_SERVICE_ROLE", "active"),
+        },
+    )
+
+
 @app.post("/api/ml/train")
 def train_endpoint(req: TrainRequest):
     try:
@@ -223,6 +239,11 @@ def retrain_new_city_endpoint(req: TrainRequest):
     Explicitly trigger a new-city adaptation run on CPU in a background thread.
     Use GET /api/ml/retrain-status to check whether retraining is in progress.
     """
+    if os.environ.get("ML_SERVICE_ROLE", "active") == "background":
+        raise HTTPException(
+            status_code=409,
+            detail="New-city retraining is disabled on read-only background ml-service pods.",
+        )
     try:
         is_known = model._is_known_city(req.latitude, req.longitude)
         model.trigger_new_city_retrain(req.latitude, req.longitude)

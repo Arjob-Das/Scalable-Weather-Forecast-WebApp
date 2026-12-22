@@ -10,6 +10,8 @@ metadata:
     app: scalable-ai-service
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: scalable-ai-service
@@ -24,6 +26,8 @@ spec:
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8010
+          securityContext:
+            allowPrivilegeEscalation: false
           env:
             - name: PYTHONUNBUFFERED
               value: "1"
@@ -37,20 +41,28 @@ spec:
               value: "false"
             - name: TORCH_THREADS
               value: "__AI_TORCH_THREADS__"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8010
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /health
               port: 8010
-            initialDelaySeconds: 20
+            initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /health
               port: 8010
-            initialDelaySeconds: 45
-            periodSeconds: 20
-            timeoutSeconds: 5
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
           volumeMounts:
             - name: ai-shared-db
               mountPath: /app/shared_db
@@ -90,6 +102,8 @@ metadata:
     app: scalable-ai-service-background
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: scalable-ai-service-background
@@ -104,6 +118,8 @@ spec:
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8010
+          securityContext:
+            allowPrivilegeEscalation: false
           env:
             - name: PYTHONUNBUFFERED
               value: "1"
@@ -117,20 +133,28 @@ spec:
               value: "true"
             - name: TORCH_THREADS
               value: "__AI_BG_TORCH_THREADS__"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8010
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /health
               port: 8010
-            initialDelaySeconds: 20
+            initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /health
               port: 8010
-            initialDelaySeconds: 45
-            periodSeconds: 20
-            timeoutSeconds: 5
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
           volumeMounts:
             - name: ai-shared-db
               mountPath: /app/shared_db

@@ -85,7 +85,7 @@ function Load-DotEnv {
     param([string]$Path)
     $map = @{}
     if (Test-Path $Path) {
-        foreach ($line in (Get-Content $Path -ErrorAction SilentlyContinue)) {
+        foreach ($line in (Get-Content $Path -Encoding UTF8 -ErrorAction SilentlyContinue)) {
             $trimmed = $line.Trim()
             if (-not $trimmed -or $trimmed.StartsWith("#") -or -not $trimmed.Contains("=")) { continue }
             $parts = $trimmed.Split("=", 2)
@@ -181,19 +181,20 @@ function Get-DynamicResources {
 
 function Apply-TemplatedYaml {
     param([string]$YamlPath, [hashtable]$Alloc)
-    $content = Get-Content $YamlPath -Raw
-    $content = $content -replace '__ML_CPU_LIMIT__',        "$($Alloc.ML_CPU_LIMIT)m"
-    $content = $content -replace '__ML_BG_CPU_LIMIT__',     "$($Alloc.ML_BG_CPU_LIMIT)m"
-    $content = $content -replace '__ML_TORCH_THREADS__',    "$($Alloc.ML_TORCH_THREADS)"
-    $content = $content -replace '__ML_BG_TORCH_THREADS__', "$($Alloc.ML_BG_TORCH_THREADS)"
-    $content = $content -replace '__AI_CPU_LIMIT__',        "$($Alloc.AI_CPU_LIMIT)m"
-    $content = $content -replace '__AI_BG_CPU_LIMIT__',     "$($Alloc.AI_BG_CPU_LIMIT)m"
-    $content = $content -replace '__AI_MEM_LIMIT__',        $Alloc.AI_MEM_LIMIT
-    $content = $content -replace '__AI_BG_MEM_LIMIT__',     $Alloc.AI_BG_MEM_LIMIT
-    $content = $content -replace '__AI_TORCH_THREADS__',    "$($Alloc.AI_TORCH_THREADS)"
-    $content = $content -replace '__AI_BG_TORCH_THREADS__', "$($Alloc.AI_BG_TORCH_THREADS)"
-    $content = $content -replace '__BACKEND_CPU_LIMIT__',   "$($Alloc.BACKEND_CPU_LIMIT)m"
-    $content = $content -replace '__POSTGRES_CPU_LIMIT__',  "$($Alloc.POSTGRES_CPU_LIMIT)m"
+    $content = Get-Content $YamlPath -Raw -Encoding UTF8
+    $content = $content.Replace('__ML_CPU_LIMIT__',        "$($Alloc.ML_CPU_LIMIT)m")
+    $content = $content.Replace('__ML_BG_CPU_LIMIT__',     "$($Alloc.ML_BG_CPU_LIMIT)m")
+    $content = $content.Replace('__ML_TORCH_THREADS__',    "$($Alloc.ML_TORCH_THREADS)")
+    $content = $content.Replace('__ML_BG_TORCH_THREADS__', "$($Alloc.ML_BG_TORCH_THREADS)")
+    $content = $content.Replace('__AI_CPU_LIMIT__',        "$($Alloc.AI_CPU_LIMIT)m")
+    $content = $content.Replace('__AI_BG_CPU_LIMIT__',     "$($Alloc.AI_BG_CPU_LIMIT)m")
+    $content = $content.Replace('__AI_MEM_LIMIT__',        $Alloc.AI_MEM_LIMIT)
+    $content = $content.Replace('__AI_BG_MEM_LIMIT__',     $Alloc.AI_BG_MEM_LIMIT)
+    $content = $content.Replace('__AI_TORCH_THREADS__',    "$($Alloc.AI_TORCH_THREADS)")
+    $content = $content.Replace('__AI_BG_TORCH_THREADS__', "$($Alloc.AI_BG_TORCH_THREADS)")
+    $content = $content.Replace('__BACKEND_CPU_LIMIT__',   "$($Alloc.BACKEND_CPU_LIMIT)m")
+    $content = $content.Replace('__POSTGRES_CPU_LIMIT__',  "$($Alloc.POSTGRES_CPU_LIMIT)m")
+    $content = $content.Replace('__CORS_ALLOWED_ORIGINS__', $corsOrigins)
 
     $rootLinux = $ROOT.Replace('\', '/')
     if ($rootLinux -match "^([A-Za-z]):/(.*)") {
@@ -201,11 +202,18 @@ function Apply-TemplatedYaml {
         $rest = $Matches[2]
         $rootLinux = "/mnt/host/$drive/$rest"
     }
-    $content = $content -replace '__WORKSPACE_ROOT__', $rootLinux
+    $content = $content.Replace('__WORKSPACE_ROOT__', $rootLinux)
 
-    $content | kubectl apply -f -
-    if ($LASTEXITCODE -ne 0) {
-        Log-Fail "kubectl apply failed for $YamlPath"
+    $tempFile = Join-Path ([System.IO.Path]::GetTempPath()) ("weather-apply-" + [Guid]::NewGuid().ToString("N") + ".yaml")
+    try {
+        [System.IO.File]::WriteAllText($tempFile, $content, [System.Text.UTF8Encoding]::new($false))
+        kubectl apply -f $tempFile
+        if ($LASTEXITCODE -ne 0) {
+            Log-Fail "kubectl apply failed for $YamlPath"
+        }
+    }
+    finally {
+        Remove-Item -Path $tempFile -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -230,10 +238,43 @@ function Apply-K8sSecret {
             POSTGRES_PASSWORD   = $DbPassword
         }
     }
-    # Pipe secret JSON directly via stdin (never passed on argv or written to disk)
-    $secretObj | ConvertTo-Json -Depth 4 | kubectl apply -f - | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Log-Fail "Failed to apply Kubernetes Secret '$SECRET_NAME'"
+    # Pipe UTF-8 (no BOM) secret JSON directly via stdin (never passed on argv or written to disk)
+    $kubectlCmd = Get-Command kubectl -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $kubectlCmd) { Log-Fail "kubectl executable not found in PATH." }
+    $secretJson = $secretObj | ConvertTo-Json -Depth 4
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $kubectlCmd.Source
+    $psi.Arguments = "apply -f -"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        $writer = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, $utf8NoBom)
+        try {
+            $writer.Write($secretJson)
+            $writer.Flush()
+        }
+        catch [System.IO.IOException] {
+            # kubectl may exit early on invalid input; inspect ExitCode and stderr below
+        }
+        finally {
+            try { $writer.Close() } catch {}
+        }
+        $proc.WaitForExit()
+        $null = $outTask.GetAwaiter().GetResult()
+        $secretErr = $errTask.GetAwaiter().GetResult()
+        if ($proc.ExitCode -ne 0) {
+            Log-Fail "Failed to apply Kubernetes Secret '$SECRET_NAME': $secretErr"
+        }
+    }
+    finally {
+        $secretJson = $null
+        if ($proc) { $proc.Dispose() }
     }
 }
 
@@ -313,8 +354,13 @@ $dbUser = if (-not [string]::IsNullOrWhiteSpace($env:POSTGRES_USER)) { $env:POST
           else { "postgres" }
 
 $dbPass = if (-not [string]::IsNullOrWhiteSpace($env:POSTGRES_PASSWORD)) { $env:POSTGRES_PASSWORD }
-          elseif ($dotenv.ContainsKey("POSTGRES_PASSWORD") -and $dotenv["POSTGRES_PASSWORD"] -and $dotenv["POSTGRES_PASSWORD"] -ne "change_me_local_dev_only") { $dotenv["POSTGRES_PASSWORD"] }
+          elseif ($dotenv.ContainsKey("POSTGRES_PASSWORD") -and $dotenv["POSTGRES_PASSWORD"]) { $dotenv["POSTGRES_PASSWORD"] }
           else { "" }
+if ($dbPass -eq "change_me_local_dev_only") { $dbPass = "" }
+
+$corsOrigins = if (-not [string]::IsNullOrWhiteSpace($env:CORS_ALLOWED_ORIGINS)) { $env:CORS_ALLOWED_ORIGINS }
+               elseif ($dotenv.ContainsKey("CORS_ALLOWED_ORIGINS") -and -not [string]::IsNullOrWhiteSpace($dotenv["CORS_ALLOWED_ORIGINS"])) { $dotenv["CORS_ALLOWED_ORIGINS"] }
+               else { "http://localhost:*,http://127.0.0.1:*" }
 
 $dynAlloc = Get-DynamicResources
 
@@ -480,22 +526,43 @@ else {
 
 # Preserve existing Postgres password in cluster Secret on re-deploy unless explicitly provided
 if ([string]::IsNullOrWhiteSpace($dbPass)) {
-    $existingB64 = kubectl get secret $SECRET_NAME -n $NS -o jsonpath="{.data.POSTGRES_PASSWORD}" 2>$null
+    $existingB64 = & {
+        $ErrorActionPreference = "Continue"
+        kubectl get secret $SECRET_NAME -n $NS --ignore-not-found -o jsonpath="{.data.POSTGRES_PASSWORD}"
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Log-Fail "Failed to query existing Kubernetes Secret '$SECRET_NAME' (refusing to overwrite credentials)."
+    }
     if (-not [string]::IsNullOrWhiteSpace($existingB64)) {
         $dbPass = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($existingB64))
         Log-Info "Reusing existing POSTGRES_PASSWORD from cluster Secret '$SECRET_NAME'"
     }
     else {
+        $existingPvc = & {
+            $ErrorActionPreference = "Continue"
+            kubectl get pvc scalable-postgres-pvc -n $NS --ignore-not-found -o name
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Log-Fail "Failed to query existing PVC 'scalable-postgres-pvc'."
+        }
+        if (-not [string]::IsNullOrWhiteSpace($existingPvc)) {
+            Log-Warn "PVC 'scalable-postgres-pvc' already exists, but Secret '$SECRET_NAME' is missing — generating a new password may break Postgres auth. Delete the PVC or set POSTGRES_PASSWORD in .env if auth fails."
+        }
         $bytes = New-Object byte[] 18
-        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
         $dbPass = [Convert]::ToBase64String($bytes).Replace("+", "-").Replace("/", "_").TrimEnd("=")
         Log-Info "Generated random POSTGRES_PASSWORD for cluster Secret '$SECRET_NAME'"
     }
 }
 
-Apply-K8sSecret -Namespace $NS -OpenWeatherKey $apiKey -DbUser $dbUser -DbPassword $dbPass
-$apiKey = $null
-$dbPass = $null
+try {
+    Apply-K8sSecret -Namespace $NS -OpenWeatherKey $apiKey -DbUser $dbUser -DbPassword $dbPass
+}
+finally {
+    $apiKey = $null
+    $dbPass = $null
+}
 Log-OK "Kubernetes Secret '$SECRET_NAME' applied (no tracked files modified)"
 
 # ============================================================
@@ -513,14 +580,21 @@ Log-OK "Postgres is Ready"
 # STEP 6 - Deploy ML Services (active seeds pretrained, background mounts RO)
 # ============================================================
 Log-Step 6 "Deploying ML Services..."
+& {
+    $ErrorActionPreference = "Continue"
+    kubectl delete hpa scalable-ml-service-background-hpa -n $NS --ignore-not-found 2>$null | Out-Null
+}
+Remove-Item -Path "$ROOT\models\ml-pretrained\.ready" -Force -ErrorAction SilentlyContinue
 Apply-TemplatedYaml -YamlPath "$ROOT\k8s\ml-service.yaml" -Alloc $dynAlloc
 kubectl rollout restart deployment/scalable-ml-service -n $NS | Out-Null
-kubectl rollout restart deployment/scalable-ml-service-background -n $NS | Out-Null
+if ($LASTEXITCODE -ne 0) { Log-Fail "Failed to restart deployment/scalable-ml-service" }
 
-Log-Info "Waiting for active ML Service to be Ready (timeout 180s)..."
+Log-Info "Waiting for active ML Service to finish seeding and become Ready (timeout 180s)..."
 kubectl rollout status deployment/scalable-ml-service -n $NS --timeout=180s
 if ($LASTEXITCODE -ne 0) { Log-Fail "Active ML Service did not become Ready within 180s" }
 
+kubectl rollout restart deployment/scalable-ml-service-background -n $NS | Out-Null
+if ($LASTEXITCODE -ne 0) { Log-Fail "Failed to restart deployment/scalable-ml-service-background" }
 Log-Info "Waiting for background ML Service to be Ready (timeout 180s)..."
 kubectl rollout status deployment/scalable-ml-service-background -n $NS --timeout=180s
 if ($LASTEXITCODE -ne 0) { Log-Fail "Background ML Service did not become Ready within 180s" }
@@ -532,11 +606,15 @@ Log-OK "ML Services are Ready"
 Log-Step 7 "Deploying consolidated AI Services..."
 
 # Clean up any legacy per-variable split AI resources from older deployments
-foreach ($legacy in @("temperature", "humidity", "precipitation", "wind-radiation")) {
-    kubectl delete deployment "scalable-ai-service-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
-    kubectl delete service "scalable-ai-service-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
-    kubectl delete deployment "scalable-ai-service-background-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
-    kubectl delete service "scalable-ai-service-background-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
+& {
+    $ErrorActionPreference = "Continue"
+    foreach ($legacy in @("temperature", "humidity", "precipitation", "wind-radiation")) {
+        kubectl delete hpa "scalable-ai-service-background-$legacy-hpa" -n $NS --ignore-not-found 2>$null | Out-Null
+        kubectl delete deployment "scalable-ai-service-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
+        kubectl delete service "scalable-ai-service-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
+        kubectl delete deployment "scalable-ai-service-background-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
+        kubectl delete service "scalable-ai-service-background-$legacy" -n $NS --ignore-not-found 2>$null | Out-Null
+    }
 }
 
 Apply-TemplatedYaml -YamlPath "$ROOT\k8s\ai-service.yaml" -Alloc $dynAlloc

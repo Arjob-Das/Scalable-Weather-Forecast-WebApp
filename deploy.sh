@@ -114,7 +114,7 @@ load_dotenv_key() {
     if [ ! -f "$env_file" ]; then
         return 0
     fi
-    (grep -E "^[[:space:]]*${key}=" "$env_file" || true) | tail -n1 | cut -d'=' -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//'
+    (grep -E "^[[:space:]]*${key}=" "$env_file" || true) | tail -n1 | cut -d'=' -f2- | sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//'
 }
 
 # ============================================================
@@ -148,8 +148,11 @@ if [ "$isUninstall" = true ]; then
     for path in "${paths_to_delete[@]}"; do
         if [ -e "$path" ]; then
             log_warn "Removing workspace artifacts at: $path..."
-            rm -rf "$path"
-            log_ok "$path removed."
+            if rm -rf "$path"; then
+                log_ok "$path removed."
+            else
+                log_warn "Could not fully remove $path (may contain root-owned files — remove manually with sudo rm -rf \"$path\")."
+            fi
         fi
     done
     clean_dir_preserving_gitkeep "$ML_DIR/pretrained"
@@ -403,11 +406,21 @@ fi
 
 # Reuse existing cluster Secret password on re-deploy unless explicitly provided
 if [ -z "$DB_PASS" ]; then
-    existing_b64="$(kubectl get secret "$SECRET_NAME" -n "$NS" -o jsonpath='{.data.POSTGRES_PASSWORD}' 2>/dev/null || true)"
+    existing_b64=""
+    if ! existing_b64="$(kubectl get secret "$SECRET_NAME" -n "$NS" --ignore-not-found -o jsonpath='{.data.POSTGRES_PASSWORD}')"; then
+        log_fail "Failed to query existing Kubernetes Secret '$SECRET_NAME' (refusing to overwrite credentials)."
+    fi
     if [ -n "$existing_b64" ]; then
         DB_PASS="$(printf '%s' "$existing_b64" | base64 --decode 2>/dev/null || printf '%s' "$existing_b64" | base64 -D)"
         log_info "Reusing existing POSTGRES_PASSWORD from cluster Secret '$SECRET_NAME'"
     else
+        existing_pvc=""
+        if ! existing_pvc="$(kubectl get pvc scalable-postgres-pvc -n "$NS" --ignore-not-found -o name)"; then
+            log_fail "Failed to query existing PVC 'scalable-postgres-pvc'."
+        fi
+        if [ -n "$existing_pvc" ]; then
+            log_warn "PVC 'scalable-postgres-pvc' already exists, but Secret '$SECRET_NAME' is missing — generating a new password may break Postgres auth. Delete the PVC or set POSTGRES_PASSWORD in .env if auth fails."
+        fi
         DB_PASS="$("$PYTHON" -c "import secrets; print(secrets.token_urlsafe(18))")"
         log_info "Generated random POSTGRES_PASSWORD for cluster Secret '$SECRET_NAME'"
     fi
@@ -437,23 +450,60 @@ json.dump(manifest, sys.stdout)
 unset OPENWEATHER_API_KEY DB_PASS
 log_ok "Kubernetes Secret '$SECRET_NAME' applied (no tracked files modified)"
 
+CORS_ALLOWED_ORIGINS_VAL="${CORS_ALLOWED_ORIGINS:-$(load_dotenv_key CORS_ALLOWED_ORIGINS || true)}"
+_cors_explicit=true
+if [ -z "$CORS_ALLOWED_ORIGINS_VAL" ]; then
+    _cors_explicit=false
+    CORS_ALLOWED_ORIGINS_VAL="http://localhost:*,http://127.0.0.1:*"
+fi
+if [ "$is_minikube" = true ] && [ "$_cors_explicit" = false ]; then
+    _mk_ip="$(minikube ip 2>/dev/null || true)"
+    _mk_ip="${_mk_ip%$'\r'}"
+    if [ -n "$_mk_ip" ]; then
+        CORS_ALLOWED_ORIGINS_VAL="${CORS_ALLOWED_ORIGINS_VAL},http://${_mk_ip}:*"
+    fi
+fi
+
 apply_templated_yaml() {
     local yaml_path="$1"
-    sed \
-        -e "s/__ML_CPU_LIMIT__/${ML_CPU_LIMIT}m/g" \
-        -e "s/__ML_BG_CPU_LIMIT__/${ML_BG_CPU_LIMIT}m/g" \
-        -e "s/__ML_TORCH_THREADS__/${ML_TORCH_THREADS}/g" \
-        -e "s/__ML_BG_TORCH_THREADS__/${ML_BG_TORCH_THREADS}/g" \
-        -e "s/__AI_CPU_LIMIT__/${AI_CPU_LIMIT}m/g" \
-        -e "s/__AI_BG_CPU_LIMIT__/${AI_BG_CPU_LIMIT}m/g" \
-        -e "s/__AI_MEM_LIMIT__/${AI_MEM_LIMIT}/g" \
-        -e "s/__AI_BG_MEM_LIMIT__/${AI_BG_MEM_LIMIT}/g" \
-        -e "s/__AI_TORCH_THREADS__/${AI_TORCH_THREADS}/g" \
-        -e "s/__AI_BG_TORCH_THREADS__/${AI_BG_TORCH_THREADS}/g" \
-        -e "s/__BACKEND_CPU_LIMIT__/${BACKEND_CPU_LIMIT}m/g" \
-        -e "s/__POSTGRES_CPU_LIMIT__/${POSTGRES_CPU_LIMIT}m/g" \
-        -e "s|__WORKSPACE_ROOT__|${ROOT}|g" \
-        "$yaml_path" | kubectl apply -f -
+    YAML_PATH="$yaml_path" \
+    ML_CPU_LIMIT="${ML_CPU_LIMIT}m" \
+    ML_BG_CPU_LIMIT="${ML_BG_CPU_LIMIT}m" \
+    ML_TORCH_THREADS="${ML_TORCH_THREADS}" \
+    ML_BG_TORCH_THREADS="${ML_BG_TORCH_THREADS}" \
+    AI_CPU_LIMIT="${AI_CPU_LIMIT}m" \
+    AI_BG_CPU_LIMIT="${AI_BG_CPU_LIMIT}m" \
+    AI_MEM_LIMIT="${AI_MEM_LIMIT}" \
+    AI_BG_MEM_LIMIT="${AI_BG_MEM_LIMIT}" \
+    AI_TORCH_THREADS="${AI_TORCH_THREADS}" \
+    AI_BG_TORCH_THREADS="${AI_BG_TORCH_THREADS}" \
+    BACKEND_CPU_LIMIT="${BACKEND_CPU_LIMIT}m" \
+    POSTGRES_CPU_LIMIT="${POSTGRES_CPU_LIMIT}m" \
+    CORS_ALLOWED_ORIGINS_VAL="${CORS_ALLOWED_ORIGINS_VAL}" \
+    WORKSPACE_ROOT="${ROOT}" \
+    "$PYTHON" -c '
+import os, sys
+with open(os.environ["YAML_PATH"], "r", encoding="utf-8") as fh:
+    text = fh.read()
+for token, key in [
+    ("__ML_CPU_LIMIT__", "ML_CPU_LIMIT"),
+    ("__ML_BG_CPU_LIMIT__", "ML_BG_CPU_LIMIT"),
+    ("__ML_TORCH_THREADS__", "ML_TORCH_THREADS"),
+    ("__ML_BG_TORCH_THREADS__", "ML_BG_TORCH_THREADS"),
+    ("__AI_CPU_LIMIT__", "AI_CPU_LIMIT"),
+    ("__AI_BG_CPU_LIMIT__", "AI_BG_CPU_LIMIT"),
+    ("__AI_MEM_LIMIT__", "AI_MEM_LIMIT"),
+    ("__AI_BG_MEM_LIMIT__", "AI_BG_MEM_LIMIT"),
+    ("__AI_TORCH_THREADS__", "AI_TORCH_THREADS"),
+    ("__AI_BG_TORCH_THREADS__", "AI_BG_TORCH_THREADS"),
+    ("__BACKEND_CPU_LIMIT__", "BACKEND_CPU_LIMIT"),
+    ("__POSTGRES_CPU_LIMIT__", "POSTGRES_CPU_LIMIT"),
+    ("__CORS_ALLOWED_ORIGINS__", "CORS_ALLOWED_ORIGINS_VAL"),
+    ("__WORKSPACE_ROOT__", "WORKSPACE_ROOT"),
+]:
+    text = text.replace(token, os.environ[key])
+sys.stdout.write(text)
+' | kubectl apply -f -
 }
 
 # ============================================================
@@ -468,17 +518,25 @@ log_info "Waiting for Postgres deployment to be Ready..."
 kubectl rollout status deployment/scalable-postgres -n "$NS" --timeout=120s
 log_ok "Postgres is Ready"
 
-# ML Services (active seeds pretrained, background mounts read-only)
+# ML Services (delete stale .ready marker, wait for active seed before restarting background)
+kubectl delete hpa scalable-ml-service-background-hpa -n "$NS" --ignore-not-found >/dev/null 2>&1 || true
+if [ "$is_minikube" = true ]; then
+    minikube ssh -- rm -f "$ROOT/models/ml-pretrained/.ready" >/dev/null 2>&1 || true
+else
+    rm -f "$ROOT/models/ml-pretrained/.ready" 2>/dev/null || log_warn "Could not remove $ROOT/models/ml-pretrained/.ready (check ownership)."
+fi
 apply_templated_yaml k8s/ml-service.yaml
 kubectl rollout restart deployment/scalable-ml-service -n "$NS" >/dev/null
-kubectl rollout restart deployment/scalable-ml-service-background -n "$NS" >/dev/null
-log_info "Waiting for ML Services to be Ready..."
+log_info "Waiting for active ML Service to finish seeding and become Ready..."
 kubectl rollout status deployment/scalable-ml-service -n "$NS" --timeout=180s
+kubectl rollout restart deployment/scalable-ml-service-background -n "$NS" >/dev/null
+log_info "Waiting for background ML Service to be Ready..."
 kubectl rollout status deployment/scalable-ml-service-background -n "$NS" --timeout=180s
 log_ok "ML Services are Ready"
 
-# Consolidated AI Services (2 pods instead of 8; remove any legacy split deployments)
+# Consolidated AI Services (2 pods instead of 8; remove any legacy split deployments and HPAs)
 for legacy in temperature humidity precipitation wind-radiation; do
+    kubectl delete hpa "scalable-ai-service-background-${legacy}-hpa" -n "$NS" --ignore-not-found >/dev/null 2>&1 || true
     kubectl delete deployment "scalable-ai-service-${legacy}" -n "$NS" --ignore-not-found >/dev/null 2>&1 || true
     kubectl delete service "scalable-ai-service-${legacy}" -n "$NS" --ignore-not-found >/dev/null 2>&1 || true
     kubectl delete deployment "scalable-ai-service-background-${legacy}" -n "$NS" --ignore-not-found >/dev/null 2>&1 || true
