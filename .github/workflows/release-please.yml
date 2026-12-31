@@ -94,7 +94,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout target release ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-release.outputs.checkout_ref }}
 
@@ -141,7 +141,7 @@ jobs:
         service: [frontend, backend, ml-service, ai-service]
     steps:
       - name: Checkout exact release ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-release.outputs.checkout_ref }}
 
