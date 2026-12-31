@@ -1,19 +1,18 @@
 # syntax=docker/dockerfile:1.4
 
-# Stage 1: Build the Spring Boot application with cached Maven repository
-FROM maven:3.9.6-eclipse-temurin-21 AS build
+# Stage 1: Build the application (uses repo Maven Wrapper to stay in sync with CI)
+FROM eclipse-temurin:21-jdk-alpine AS build
 ARG MVN_THREADS=1
 WORKDIR /app
-
-COPY pom.xml .
+COPY mvnw pom.xml ./
+COPY .mvn .mvn
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn dependency:go-offline -B
-
+    sed -i 's/\r$//' mvnw && chmod +x mvnw && ./mvnw dependency:go-offline -B
 COPY src ./src
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn clean package -DskipTests -T ${MVN_THREADS} -B
+    ./mvnw clean package -DskipTests -T ${MVN_THREADS} -B
 
-# Stage 2: Minimal non-root JRE runtime image
+# Stage 2: Run the application as non-root user
 FROM eclipse-temurin:21-jre-alpine
 RUN addgroup -S -g 10001 appgroup && adduser -S -u 10001 -G appgroup appuser
 WORKDIR /app

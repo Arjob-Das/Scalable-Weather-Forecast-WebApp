@@ -2,6 +2,10 @@ target/
 .git/
 .gitignore
 .dockerignore
-.mvn/
-mvnw
 mvnw.cmd
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.log
