@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & General Discussion
+    url: https://github.com/Arjob-Das/Scalable-Weather-Forecast-WebApp/discussions
+    about: Ask usage questions, share deployment tips, or brainstorm ideas in GitHub Discussions so Issues remain actionable.
+  - name: Report a Security Vulnerability
+    url: https://github.com/Arjob-Das/Scalable-Weather-Forecast-WebApp/security/advisories/new
+    about: Privately report security vulnerabilities instead of opening a public issue.

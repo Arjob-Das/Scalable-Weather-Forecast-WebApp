@@ -1,0 +1,27 @@
+# CODEOWNERS
+# Require explicit owner review on infrastructure, container, release, and ML changes.
+# Replace @Arjob-Das with team handles (e.g. @org/infra, @org/ml-platform) as contributors grow.
+
+# Default fallback owner
+* @Arjob-Das
+
+# CI/CD, governance, templates, and release automation
+/.github/ @Arjob-Das
+/release-please-config.json @Arjob-Das
+/.release-please-manifest.json @Arjob-Das
+/.yamllint.yml @Arjob-Das
+/pyproject.toml @Arjob-Das
+
+# Infrastructure, Kubernetes manifests, containers, and deployment scripts
+/k8s/ @Arjob-Das
+**/Dockerfile @Arjob-Das
+/docker-compose.yml @Arjob-Das
+/deploy.sh @Arjob-Das
+/deploy.ps1 @Arjob-Das
+/manage_api_keys.py @Arjob-Das
+
+# Core application & ML services
+/ml-service/ @Arjob-Das
+/ai-service/ @Arjob-Das
+/backend/ @Arjob-Das
+/frontend/ @Arjob-Das

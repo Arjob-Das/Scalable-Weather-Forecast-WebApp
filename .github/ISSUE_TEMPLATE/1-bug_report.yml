@@ -1,0 +1,87 @@
+name: Bug Report
+description: Report a runtime defect, crash, or unexpected behavior in any service or deployment target.
+title: "[Bug]: "
+labels: ["type:bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Fill out the runtime context below so we can reproduce and route it quickly.
+        **Never paste real API keys, `.env` values, or Kubernetes Secret payloads in logs.**
+
+  - type: dropdown
+    id: service
+    attributes:
+      label: Service / Component
+      description: Which service or layer is experiencing the bug?
+      options:
+        - "api (backend / Spring Boot)"
+        - "ml-service (PyTorch LSTM inference)"
+        - "ai-service (Qwen2.5 LLM insights)"
+        - "trainer (train_local.py / train_city.py)"
+        - "frontend (React / Vite / Nginx)"
+        - "k8s (manifests / deploy.sh / deploy.ps1 / Docker Compose)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Runtime Environment
+      description: Where did this failure occur?
+      options:
+        - bare-metal
+        - docker
+        - k8s
+        - wsl2
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Commit SHA, Release Tag, or Image Tag
+      description: "e.g., v0.1.0, sha-24fa257, or local branch commit"
+      placeholder: "e.g., main @ 24fa257"
+    validations:
+      required: false
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Concisely describe what happened and what you expected to happen.
+      placeholder: "Expected /api/weather/forecast to return 7-day LSTM predictions; received HTTP 503."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact commands, API calls, or UI actions to reproduce the issue.
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Stack Trace
+      description: Paste sanitized service logs (`kubectl logs`, `docker compose logs`, or browser console errors).
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: I confirmed no secrets, API keys, or credentials are included in this report.
+          required: true
+        - label: I searched existing issues to verify this is not a duplicate.
+          required: true

@@ -1,0 +1,62 @@
+name: Feature / Architecture Plan (RFC)
+description: Propose a new feature, architectural change, or infra upgrade with scope, rollout, and acceptance criteria.
+title: "[Plan]: "
+labels: ["type:feature", "needs-plan-review"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this RFC ticket to align on scope, contracts, and rollback strategy before opening a large PR.
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Problem Statement & Scope
+      description: What problem does this solve, why now, and what is explicitly out of scope?
+      placeholder: "Problem:\n...\n\nIn scope:\n- ...\n\nOut of scope:\n- ..."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: affected_modules
+    attributes:
+      label: Affected Modules
+      description: Select every repository area touched by this plan.
+      options:
+        - label: "backend/ (Spring Boot / Java 21 / PostgreSQL)"
+        - label: "frontend/ (React / TypeScript / Vite / Nginx)"
+        - label: "ml-service/ (PyTorch WeatherLSTM / training)"
+        - label: "ai-service/ (Qwen2.5 insights / SQLite cache)"
+        - label: "k8s/ (Kubernetes manifests / HPA / probes / volumes)"
+        - label: "docker-compose.yml / deploy.sh / deploy.ps1 / manage_api_keys.py"
+        - label: ".github/ (CI, PR guardrails, release pipeline)"
+
+  - type: textarea
+    id: contracts
+    attributes:
+      label: API, Schema, Config & Model Contract Changes
+      description: List any HTTP endpoint, PostgreSQL schema, `.env.example` / `weather-app-secrets` key, K8s `__TOKEN__`, or `model_config.json` changes.
+      placeholder: "None, or specify endpoint/schema/env deltas and backward-compatibility strategy."
+    validations:
+      required: true
+
+  - type: textarea
+    id: rollout
+    attributes:
+      label: Rollout & Rollback Notes
+      description: How will this change be deployed (staging -> prod / image tag bump) and safely rolled back if regressions occur?
+      placeholder: "Rollout:\n- ...\n\nRollback:\n- Revert manifest tag to previous immutable SemVer/SHA tag."
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria & Verification Plan
+      description: Measurable done criteria, unit/integration tests (mocked external APIs), and manual checks.
+      value: |
+        - [ ] Unit tests cover new logic (with external weather APIs mocked)
+        - [ ] CI passes (`python-quality`, `backend-ci`, `frontend-ci`, `k8s-and-yaml-lint`, `docker-build`)
+        - [ ] Docs / `.env.example` / K8s manifests updated where applicable
+    validations:
+      required: true
