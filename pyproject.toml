@@ -30,7 +30,7 @@ python_version = "3.12"
 warn_unused_ignores = true
 warn_redundant_casts = true
 ignore_missing_imports = true
-files = ["manage_api_keys.py", ".github/scripts", "tests"]
+files = ["manage_api_keys.py", "ml-service/weather_http.py", ".github/scripts", "tests"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

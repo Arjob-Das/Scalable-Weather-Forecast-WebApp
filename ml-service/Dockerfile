@@ -29,7 +29,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 
 # Copy application source files and city coordinate dataset
-COPY app.py model.py train_city.py worldcities.csv ./
+COPY app.py model.py weather_http.py train_city.py worldcities.csv ./
 COPY weather_cache/ ./weather_cache/
 
 # Bake pre-trained artefacts produced locally by train_local.py ONCE into
