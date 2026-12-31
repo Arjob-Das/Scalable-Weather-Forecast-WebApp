@@ -1,5 +1,6 @@
 package com.weatherapp.backend.model;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
@@ -29,12 +30,13 @@ public class WeatherQuery {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(name = "city_name", nullable = false)
+    @Column(name = "city_name", length = 255, nullable = false)
     private String cityName;
 
     private Double latitude;
     private Double longitude;
 
+    @JsonFormat(pattern = "yyyy-MM-dd'T'HH:mm:ss'Z'", timezone = "UTC")
     @Column(name = "queried_at")
     private LocalDateTime queriedAt;
 

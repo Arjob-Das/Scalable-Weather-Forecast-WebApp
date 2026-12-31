@@ -26,37 +26,67 @@ train_city.py (inside the container) handles new-city retraining.
 train_local.py is run LOCALLY (with CUDA) before the Docker image is built.
 """
 
+import contextlib
 import copy
-import datetime
-import json
+import gc
 import os
+import json
+import datetime
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-
+from concurrent.futures import ThreadPoolExecutor
+import requests
 import pandas as pd
 import numpy as np
-import requests
-
-from weather_http import (
-    OPEN_METEO_ARCHIVE_URL,
-    OPEN_METEO_DAILY_PARAM,
-    OPEN_METEO_FORECAST_URL,
-    _utcnow,
-    get_with_rate_limit,
-)
-
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import seaborn as sns
 
 import torch
-import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import TensorDataset, DataLoader
+
+from config import (
+    BASE_DIR, PRETRAINED_DIR, FINETUNED_DIR,
+    get_data_path, coord_key, haversine_km, is_file_fresh, POD_ID,
+    resolve_pretrained_file, utc_now,
+)
+from data_utils import scale_dataframe, inverse_scale_predictions
+from weather_api import (
+    scrape_last_30_days_daily_data,
+    fetch_daily_forecast,
+)
+from visualizer import generate_forecast_chart as generate_forecast_chart
+import ml_lock
+
+try:
+    import gpu_scheduler
+except ImportError:
+    _shared_dir = os.path.abspath(os.path.join(BASE_DIR, "..", "shared"))
+    if _shared_dir not in sys.path:
+        sys.path.insert(0, _shared_dir)
+    import gpu_scheduler
+
+# Per-thread reusable HTTP session for AI trigger calls (requests.Session is not thread-safe)
+_trigger_thread_local = threading.local()
+
+
+def _get_trigger_session() -> requests.Session:
+    sess = getattr(_trigger_thread_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _trigger_thread_local.session = sess
+    return sess
+
+
+# Bounded thread pool for non-blocking AI insight trigger dispatch
+_trigger_executor = ThreadPoolExecutor(
+    max_workers=int(os.environ.get("AI_TRIGGER_WORKERS", "4")),
+    thread_name_prefix="trigger-ai",
+)
 
 # Configure PyTorch CPU thread count dynamically based on TORCH_THREADS env var.
 # Default to 2 for optimal CPU performance, or use env value.
@@ -65,67 +95,16 @@ torch.set_num_threads(_torch_threads)
 print(f"[config] PyTorch threads={_torch_threads}")
 
 # ------------------------------------------------------------------ #
-# Matplotlib theme
+# Paths  (directories come from config.py; only file-level paths here)
 # ------------------------------------------------------------------ #
 
-sns.set_theme(style="darkgrid")
-plt.rcParams.update({
-    "figure.facecolor": "#1e1e24",
-    "axes.facecolor": "#2a2a35",
-    "text.color": "#f8f9fa",
-    "axes.labelcolor": "#f8f9fa",
-    "xtick.color": "#f8f9fa",
-    "ytick.color": "#f8f9fa",
-    "grid.color": "#444455",
-})
-
-# ------------------------------------------------------------------ #
-# Paths
-# ------------------------------------------------------------------ #
-
-_BASE = os.path.dirname(os.path.abspath(__file__))
-if os.path.exists(os.path.join(_BASE, "..", "models", "ml-service")):
-    MODEL_DIR = os.path.abspath(os.path.join(_BASE, "..", "models", "ml-service"))
-else:
-    MODEL_DIR = os.path.join(_BASE, "models")
-PRETRAINED_DIR = os.path.join(_BASE, "pretrained")
-PRETRAINED_BAKED_DIR = os.path.join(_BASE, "pretrained_baked")
-FINETUNED_DIR = os.path.join(MODEL_DIR, "finetuned")
-
-ALLOWED_CHART_TYPES = frozenset(
-    {"temperature", "humidity", "precipitation", "wind_radiation"}
-)
-
-
-def resolve_pretrained_file(filename: str) -> str:
-    """Return path in writable pretrained/ if present, else fall back to pretrained_baked/."""
-    primary = os.path.join(PRETRAINED_DIR, filename)
-    if os.path.exists(primary):
-        return primary
-    baked = os.path.join(PRETRAINED_BAKED_DIR, filename)
-    if os.path.exists(baked):
-        return baked
-    return primary
-
-
-def _atomic_to_csv(df: pd.DataFrame, target_path: str) -> None:
-    target_dir = os.path.dirname(target_path) or "."
-    os.makedirs(target_dir, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp", prefix="weather_")
-    os.close(fd)
-    try:
-        df.to_csv(tmp_path, index=False)
-        os.replace(tmp_path, target_path)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
-
-os.makedirs(MODEL_DIR, exist_ok=True)
-os.makedirs(FINETUNED_DIR, exist_ok=True)
+MODEL_PATH = os.path.join(PRETRAINED_DIR, "global_weather_model.pth")
+SCALER_PATH = os.path.join(PRETRAINED_DIR, "scaler_params.json")
+CONFIG_PATH = os.path.join(PRETRAINED_DIR, "model_config.json")
+CITIES_INDEX_PATH = os.path.join(PRETRAINED_DIR, "training_cities.json")
 
 # Fine-tuned model cache TTL: refresh after this many days
-CACHE_TTL_DAYS = 7
+CACHE_TTL_DAYS = int(os.environ.get("CACHE_TTL_DAYS", "7"))
 
 # Distance threshold (decimal degrees ≈ ~15 km) to consider a
 # coordinate "matched" to a known training city.
@@ -136,79 +115,7 @@ KNOWN_CITY_RADIUS = 0.15
 # These MUST match train_local.py MODEL_CONFIG.
 # ------------------------------------------------------------------ #
 
-def get_dynamic_model_config():
-    hidden_dim = 128
-    num_layers = 3
-
-    if torch.cuda.is_available():
-        try:
-            free_mem, _ = torch.cuda.mem_get_info(0)
-            free_vram_gb = free_mem / (1024 ** 3)
-            
-            if free_vram_gb > 6.0:
-                hidden_dim = 512
-                num_layers = 7
-            elif free_vram_gb > 3.0:
-                hidden_dim = 256
-                num_layers = 3
-            else:
-                hidden_dim = 128
-                num_layers = 3
-        except Exception:
-            hidden_dim = 256
-            num_layers = 3
-            
-    return {
-        "input_dim": 17,
-        "hidden_dim": hidden_dim,
-        "num_layers": num_layers,
-        "output_len": 7,
-        "output_dim": 12,
-        "dropout": 0.3,
-        "seq_len": 30,
-    }
-
-_DEFAULT_CONFIG = get_dynamic_model_config()
-
-# ------------------------------------------------------------------ #
-# Model Architecture
-# ------------------------------------------------------------------ #
-
-
-class WeatherLSTM(nn.Module):
-    """
-    Multi-layer LSTM for multi-step weather forecasting.
-    Instantiated with parameters read from model_config.json so it always
-    matches the architecture used by train_local.py.
-    """
-
-    def __init__(
-        self,
-        input_dim: int = _DEFAULT_CONFIG["input_dim"],
-        hidden_dim: int = _DEFAULT_CONFIG["hidden_dim"],
-        num_layers: int = _DEFAULT_CONFIG["num_layers"],
-        output_len: int = _DEFAULT_CONFIG["output_len"],
-        output_dim: int = _DEFAULT_CONFIG["output_dim"],
-        dropout: float = _DEFAULT_CONFIG["dropout"],
-    ):
-        super(WeatherLSTM, self).__init__()
-        self.lstm = nn.LSTM(
-            input_dim,
-            hidden_dim,
-            num_layers,
-            batch_first=True,
-            dropout=dropout if num_layers > 1 else 0.0,
-        )
-        self.fc = nn.Linear(hidden_dim, output_len * output_dim)
-        self.output_len = output_len
-        self.output_dim = output_dim
-
-    def forward(self, x):
-        out, _ = self.lstm(x)
-        last_out = out[:, -1, :]  # [batch, hidden_dim]
-        out = self.fc(last_out)   # [batch, output_len * output_dim]
-        return out.view(-1, self.output_len, self.output_dim)
-
+from model_arch import WeatherLSTM, _DEFAULT_CONFIG, WeightedMSELoss
 
 # ------------------------------------------------------------------ #
 # Global state
@@ -218,17 +125,19 @@ SCALER = None
 GLOBAL_MODEL = None
 MODEL_CONFIG = dict(_DEFAULT_CONFIG)
 
-# Inference device — CPU is fine for the service; CUDA used if present
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
 # Set of (lat, lon) tuples from training, for new-city detection
 _TRAINING_COORDS: list = []
 
 # Lock for new-city retraining (only one background job at a time)
 _retrain_lock = threading.Lock()
 
-# Lock for fine-tuning and cache operations (prevents concurrent CPU/OOM spikes)
-fine_tune_lock = threading.Lock()
+# RLock for fine-tuning and cache operations (prevents concurrent CPU/OOM spikes)
+# RLock allows safe nested acquisition; timeout fallback prevents deadlocks.
+fine_tune_lock = threading.RLock()
+
+# Lock protecting GLOBAL_MODEL reload to prevent races between
+# concurrent retrain completion and inference threads.
+_model_load_lock = threading.RLock()
 
 
 # ------------------------------------------------------------------ #
@@ -236,20 +145,23 @@ fine_tune_lock = threading.Lock()
 # ------------------------------------------------------------------ #
 
 
-def load_pretrained_model() -> None:
+def load_pretrained_model() -> bool:
     """
     Load scaler, arch config, and model weights from pretrained/.
     Also loads the training cities index for new-city detection.
     Safe to call multiple times (reloads after retraining).
+    Builds all artifacts into local variables before swapping globals
+    atomically under _model_load_lock.
     """
     global SCALER, GLOBAL_MODEL, MODEL_CONFIG, _TRAINING_COORDS
 
     # 1. Scaler params
+    new_scaler = None
     scaler_path = resolve_pretrained_file("scaler_params.json")
     if os.path.exists(scaler_path):
         with open(scaler_path, "r", encoding="utf-8") as f:
-            SCALER = json.load(f)
-        print("Successfully loaded scaler parameters:", SCALER)
+            new_scaler = json.load(f)
+        print("Successfully loaded scaler parameters:", new_scaler)
     else:
         print(f"Warning: scaler parameters not found at {scaler_path}")
 
@@ -257,39 +169,45 @@ def load_pretrained_model() -> None:
     config_path = resolve_pretrained_file("model_config.json")
     if os.path.exists(config_path):
         with open(config_path, "r", encoding="utf-8") as f:
-            MODEL_CONFIG = json.load(f)
-        print(f"Model config loaded: {MODEL_CONFIG}")
+            new_config = json.load(f)
+        print(f"Model config loaded: {new_config}")
     else:
-        MODEL_CONFIG = dict(_DEFAULT_CONFIG)
+        new_config = dict(_DEFAULT_CONFIG)
         print(
             f"Warning: model_config.json not found at {config_path}. "
-            f"Using defaults: {MODEL_CONFIG}"
+            f"Using defaults: {new_config}"
         )
 
-    # 3. Model weights
+    # 3. Model weights (fully build, load_state_dict, and eval() before swapping globals)
+    new_model = None
+    model_load_failed = False
     model_path = resolve_pretrained_file("global_weather_model.pth")
     if os.path.exists(model_path):
         try:
-            GLOBAL_MODEL = WeatherLSTM(
-                input_dim=MODEL_CONFIG["input_dim"],
-                hidden_dim=MODEL_CONFIG["hidden_dim"],
-                num_layers=MODEL_CONFIG["num_layers"],
-                output_len=MODEL_CONFIG["output_len"],
-                output_dim=MODEL_CONFIG["output_dim"],
-                dropout=MODEL_CONFIG["dropout"],
+            candidate = WeatherLSTM(
+                input_dim=new_config["input_dim"],
+                hidden_dim=new_config["hidden_dim"],
+                num_layers=new_config["num_layers"],
+                output_len=new_config["output_len"],
+                output_dim=new_config["output_dim"],
+                dropout=new_config["dropout"],
+                bidirectional=new_config.get("bidirectional", True),
             )
-            GLOBAL_MODEL.load_state_dict(
+            candidate.load_state_dict(
                 torch.load(model_path, map_location="cpu", weights_only=True)
             )
-            GLOBAL_MODEL.eval()
+            candidate.eval()
+            new_model = candidate
             print(
                 f"Successfully loaded pre-trained LSTM model weights "
-                f"(hidden={MODEL_CONFIG['hidden_dim']}, "
-                f"layers={MODEL_CONFIG['num_layers']})"
+                f"(hidden={new_config['hidden_dim']}, "
+                f"layers={new_config['num_layers']}, "
+                f"bidirectional={new_config.get('bidirectional', True)})"
             )
         except Exception as e:
             print(f"Error loading PyTorch LSTM weights: {e}")
-            GLOBAL_MODEL = None
+            new_model = None
+            model_load_failed = True
     else:
         print(f"Warning: PyTorch model weights not found at {model_path}")
 
@@ -297,82 +215,64 @@ def load_pretrained_model() -> None:
     cities_index_path = resolve_pretrained_file("training_cities.json")
     if os.path.exists(cities_index_path):
         with open(cities_index_path, "r", encoding="utf-8") as f:
-            _TRAINING_COORDS = json.load(f)
-        print(f"Training cities index loaded: {len(_TRAINING_COORDS)} cities")
+            new_coords = json.load(f)
+        print(f"Training cities index loaded: {len(new_coords)} cities")
     else:
-        _TRAINING_COORDS = []
+        new_coords = []
         print(
             "Warning: training_cities.json not found. "
             "New-city detection disabled until training is run."
         )
 
+    # Atomically swap all globals together under _model_load_lock.
+    # If reloading failed while a healthy model is already loaded, keep the existing model/scaler/config.
+    with _model_load_lock:
+        if (model_load_failed or new_model is None or new_scaler is None) and GLOBAL_MODEL is not None:
+            print("Warning: Keeping previously loaded GLOBAL_MODEL after failed/incomplete reload.")
+            return False
+        SCALER = new_scaler
+        MODEL_CONFIG = new_config
+        GLOBAL_MODEL = new_model
+        _TRAINING_COORDS = new_coords
+    return not (model_load_failed or new_model is None or new_scaler is None)
 
-def get_cached_weather_data(lat: float, lon: float, num_days: int = 40) -> pd.DataFrame:
-    """
-    Search for a cached CSV file in weather_cache/ that matches the closest city
-    in the training set (_TRAINING_COORDS), and extract a window of `num_days`
-    matching the current season.
-    """
-    if not _TRAINING_COORDS:
-        return pd.DataFrame()
-    try:
-        # Find the training city with the minimum distance
-        min_dist = float('inf')
-        closest_city = None
-        
-        for c in _TRAINING_COORDS:
-            if "lat" in c and "lon" in c:
-                dist = np.sqrt((c["lat"] - lat)**2 + (c["lon"] - lon)**2)
-                if dist < min_dist:
-                    min_dist = dist
-                    closest_city = c
-                    
-        if closest_city and min_dist < 2.0: # Match if within ~200km
-            city_name = closest_city.get("name")
-            if city_name:
-                safe_name = city_name.replace(" ", "_").replace("/", "_").replace("\\", "_")
-                cache_file = os.path.join(_BASE, "weather_cache", f"{safe_name}.csv")
-                if os.path.exists(cache_file):
-                    print(f"[fallback cache MATCH] Closest cached city: {city_name} at distance {min_dist:.4f} deg")
-                    df = pd.read_csv(cache_file)
-                    df["date"] = pd.to_datetime(df["date"])
-                    
-                    # Fill missing columns for robustness
-                    if "dew_point" not in df.columns:
-                        df["dew_point"] = df["temp_mean"] - ((100.0 - df["humidity_mean"]) / 5.0)
-                    if "snowfall" not in df.columns:
-                        df["snowfall"] = 0.0
-                    if "wind_gusts" not in df.columns:
-                        df["wind_gusts"] = df["wind_speed"] * 1.3
-                    if "soil_temp" not in df.columns:
-                        df["soil_temp"] = df["temp_mean"]
-                    if "soil_moisture" not in df.columns:
-                        df["soil_moisture"] = 0.25
 
-                    # Align with current season: find a date in the cache matching the current month and day
-                    today = datetime.date.today()
-                    df["month"] = df["date"].dt.month
-                    df["day"] = df["date"].dt.day
-                    
-                    matches = df[(df["month"] == today.month) & (df["day"] == today.day)]
-                    if not matches.empty:
-                        idx = matches.index[-1]
-                    else:
-                        idx = len(df) - 1
-                        
-                    start_idx = max(0, idx - num_days + 1)
-                    sub_df = df.iloc[start_idx : idx + 1].copy()
-                    sub_df = sub_df.drop(columns=["month", "day"])
-                    
-                    # Overwrite the dates to match the current date ending yesterday
-                    target_dates = [pd.Timestamp(today - datetime.timedelta(days=i)) for i in range(1, len(sub_df) + 1)]
-                    sub_df["date"] = list(reversed(target_dates))
-                    
-                    print(f"[fallback cache season aligned] Extracted {len(sub_df)} days ending on {sub_df['date'].max().strftime('%Y-%m-%d')}")
-                    return sub_df
-    except Exception as e:
-        print(f"Error matching city cache for ({lat}, {lon}): {e}")
-    return pd.DataFrame()
+def resolve_runtime_device(
+    background: bool = False,
+    model_config: dict | None = None,
+    manager=None,
+) -> torch.device:
+    """Resolve runtime device via gpu_scheduler without eagerly touching torch.cuda."""
+    mgr = gpu_scheduler.get_default_manager() if manager is None else manager
+    if model_config is None:
+        with _model_load_lock:
+            cfg = dict(MODEL_CONFIG)
+    else:
+        cfg = model_config
+    required_mb = gpu_scheduler.estimate_ml_vram_mb(model_config=cfg)
+    role = os.environ.get("ML_SERVICE_ROLE", "active").strip().lower()
+    workload = "ml_bg" if role == "background" else "ml_active"
+    decision = mgr.acquire_persistent_slot(workload=workload, required_mb=required_mb)
+    return torch.device(decision.device)
+
+
+def get_gpu_status() -> dict:
+    """Return JSON-serializable GPU scheduler status without touching torch.cuda."""
+    return gpu_scheduler.get_default_manager().status_dict()
+
+
+def _clone_global_model(device: torch.device | str | None = None) -> "WeatherLSTM":
+    """Thread-safely deep-copy GLOBAL_MODEL onto `device` (default CPU) under _model_load_lock.
+    GLOBAL_MODEL itself always remains strictly on CPU."""
+    target_device = torch.device("cpu") if device is None else torch.device(device)
+    with _model_load_lock:
+        if GLOBAL_MODEL is None:
+            raise RuntimeError("Global model not loaded — call load_pretrained_model() first.")
+        cloned = copy.deepcopy(GLOBAL_MODEL)
+    return cloned.to(target_device)
+
+
+# get_cached_weather_data is imported from weather_api
 
 
 # Load on import
@@ -380,87 +280,16 @@ load_pretrained_model()
 
 
 # ------------------------------------------------------------------ #
-# Utility helpers
+# Utility helpers  (get_data_path, coord_key, is_file_fresh → config.py)
 # ------------------------------------------------------------------ #
 
 
-def get_data_path(lat: float, lon: float) -> str:
-    lat_r, lon_r = round(lat, 2), round(lon, 2)
-    return os.path.join(MODEL_DIR, f"data_{lat_r}_{lon_r}.csv")
-
-
-def _coord_key(lat: float, lon: float) -> str:
-    """Stable filename-safe key for a coordinate pair."""
-    return f"{round(lat, 2)}_{round(lon, 2)}"
-
-
 def _finetuned_path(lat: float, lon: float) -> str:
-    return os.path.join(FINETUNED_DIR, f"finetuned_{_coord_key(lat, lon)}.pth")
+    return os.path.join(FINETUNED_DIR, f"finetuned_{coord_key(lat, lon)}.pth")
 
 
 def _finetuned_meta_path(lat: float, lon: float) -> str:
-    return os.path.join(FINETUNED_DIR, f"finetuned_{_coord_key(lat, lon)}.meta.json")
-
-
-def is_file_fresh(path: str, max_age_seconds: float = 86400) -> bool:
-    """Return True if the file exists and is less than max_age_seconds old."""
-    if not os.path.exists(path):
-        return False
-    mtime = os.path.getmtime(path)
-    age = time.time() - mtime
-    return age < max_age_seconds
-
-
-def _scale_df(df: pd.DataFrame) -> np.ndarray:
-    """Normalise df columns and add seasonal date features. Returns float32 [N, 17]."""
-    temp = (df["temp_mean"].values - SCALER["temp_mean"]) / SCALER["temp_std"]
-    temp_max = (df["temp_max"].values - SCALER["temp_max"]) / SCALER["temp_max_std"]
-    temp_min = (df["temp_min"].values - SCALER["temp_min"]) / SCALER["temp_min_std"]
-    hum = (df["humidity_mean"].values - SCALER["humidity_mean"]) / SCALER["humidity_std"]
-    prec = (df["precipitation"].values - SCALER["precipitation_mean"]) / SCALER["precipitation_std"]
-    wind = (df["wind_speed"].values - SCALER["wind_speed"]) / SCALER["wind_speed_std"]
-    rad = (df["shortwave_radiation"].values - SCALER["shortwave_radiation"]) / SCALER["shortwave_radiation_std"]
-    dew_point = (df["dew_point"].values - SCALER["dew_point"]) / SCALER["dew_point_std"]
-    snowfall = (df["snowfall"].values - SCALER["snowfall"]) / SCALER["snowfall_std"]
-    wind_gusts = (df["wind_gusts"].values - SCALER["wind_gusts"]) / SCALER["wind_gusts_std"]
-    soil_temp = (df["soil_temp"].values - SCALER["soil_temp"]) / SCALER["soil_temp_std"]
-    soil_moisture = (df["soil_moisture"].values - SCALER["soil_moisture"]) / SCALER["soil_moisture_std"]
-    
-    # Extract separate date features and focus on month
-    dates = pd.to_datetime(df["date"])
-    year = dates.dt.year.values
-    month = dates.dt.month.values
-    day = dates.dt.day.values
-    
-    year_scaled = (year - 2021.0) / 10.0
-    month_scaled = (month - 1.0) / 11.0
-    day_scaled = (day - 1.0) / 30.0
-    
-    sin_month = np.sin(2 * np.pi * month / 12.0)
-    cos_month = np.cos(2 * np.pi * month / 12.0)
-    
-    return np.stack(
-        [
-            temp,
-            temp_max,
-            temp_min,
-            hum,
-            prec,
-            wind,
-            rad,
-            dew_point,
-            snowfall,
-            wind_gusts,
-            soil_temp,
-            soil_moisture,
-            year_scaled,
-            month_scaled,
-            day_scaled,
-            sin_month,
-            cos_month
-        ],
-        axis=1
-    ).astype(np.float32)
+    return os.path.join(FINETUNED_DIR, f"finetuned_{coord_key(lat, lon)}.meta.json")
 
 
 def _is_known_city(lat: float, lon: float) -> bool:
@@ -468,60 +297,91 @@ def _is_known_city(lat: float, lon: float) -> bool:
     Return True if (lat, lon) is within KNOWN_CITY_RADIUS decimal degrees
     of any city used during initial training.
     """
-    if not _TRAINING_COORDS:
+    with _model_load_lock:
+        coords = list(_TRAINING_COORDS)
+    if not coords:
         return True  # If no index exists, assume known (safe default)
-    for c in _TRAINING_COORDS:
+    for c in coords:
         if abs(c["lat"] - lat) < KNOWN_CITY_RADIUS and abs(c["lon"] - lon) < KNOWN_CITY_RADIUS:
             return True
     return False
 
 
-def _is_cache_fresh(lat: float, lon: float) -> bool:
-    """Return True if the per-city fine-tuned weights exist and are within CACHE_TTL_DAYS."""
+def _is_cache_fresh(
+    lat: float,
+    lon: float,
+    min_updated_at: datetime.datetime | None = None,
+) -> bool:
+    """Return True if the per-city fine-tuned weights are within CACHE_TTL_DAYS (and newer than min_updated_at if set)."""
     meta_path = _finetuned_meta_path(lat, lon)
     pt_path = _finetuned_path(lat, lon)
-    if not os.path.exists(meta_path) or not os.path.exists(pt_path):
+    if not os.path.exists(meta_path):
+        return False
+    if not os.path.exists(pt_path):
         return False
     try:
-        with open(meta_path, "r", encoding="utf-8") as f:
+        with open(meta_path, encoding="utf-8") as f:
             meta = json.load(f)
-        # Prefer updated_at over created_at for freshness check
-        ts_str = meta.get("updated_at") or meta.get("created_at")
+        # Prefer updated_at over created_at for freshness check (require updated_at when min_updated_at is set)
+        ts_str = (
+            meta.get("updated_at")
+            if min_updated_at is not None
+            else (meta.get("updated_at") or meta.get("created_at"))
+        )
         if not ts_str:
             return False
-        created = datetime.datetime.fromisoformat(ts_str)
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=datetime.timezone.utc)
-        age_seconds = (_utcnow() - created).total_seconds()
-        return 0 <= age_seconds < CACHE_TTL_DAYS * 86400
+        updated = datetime.datetime.fromisoformat(str(ts_str).strip().replace("Z", "+00:00"))
+        if updated.tzinfo is not None:
+            updated = updated.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        if min_updated_at is not None and updated <= min_updated_at:
+            return False
+        age_days = (utc_now() - updated).total_seconds() / 86400.0
+        return age_days < CACHE_TTL_DAYS
     except Exception:
         return False
 
 
 def _save_finetuned_cache(model: "WeatherLSTM", lat: float, lon: float) -> None:
-    """Persist fine-tuned weights (float16 precision) + metadata atomically to disk."""
+    """Persist finite fine-tuned weights (float16 when within safe bounds, else float32) + metadata atomically."""
     os.makedirs(FINETUNED_DIR, exist_ok=True)
     pt_path = _finetuned_path(lat, lon)
 
-    # Save model weights in float16 precision to halve checkpoint disk size
+    fp16_max = 65504.0
     state_dict = model.state_dict()
-    half_state_dict = {k: v.detach().cpu().half() for k, v in state_dict.items()}
-    fd_pt, tmp_pt = tempfile.mkstemp(dir=FINETUNED_DIR, suffix=".tmp", prefix="ft_")
-    os.close(fd_pt)
+    save_state_dict = {}
+    for k, v in state_dict.items():
+        cpu_v = v.detach().cpu()
+        if cpu_v.is_floating_point():
+            if not torch.isfinite(cpu_v).all():
+                raise ValueError(f"Refusing to cache non-finite weight tensor '{k}' for ({lat}, {lon})")
+            max_abs = float(cpu_v.abs().max().item()) if cpu_v.numel() > 0 else 0.0
+            if max_abs <= fp16_max:
+                half_v = cpu_v.half()
+                save_state_dict[k] = half_v if torch.isfinite(half_v).all() else cpu_v.float()
+            else:
+                save_state_dict[k] = cpu_v.float()
+        else:
+            save_state_dict[k] = cpu_v
+
+    fd, tmp_pt = tempfile.mkstemp(dir=FINETUNED_DIR, suffix=".pth.tmp", prefix="ft_")
+    os.close(fd)
     try:
-        torch.save(half_state_dict, tmp_pt)
+        torch.save(save_state_dict, tmp_pt)
         os.replace(tmp_pt, pt_path)
     except Exception:
         if os.path.exists(tmp_pt):
-            os.remove(tmp_pt)
+            try:
+                os.remove(tmp_pt)
+            except OSError:
+                pass
         raise
 
-    now_str = _utcnow().isoformat()
+    now_str = utc_now().isoformat()
     meta_path = _finetuned_meta_path(lat, lon)
     existing_meta = {}
     if os.path.exists(meta_path):
         try:
-            with open(meta_path, "r", encoding="utf-8") as f:
+            with open(meta_path, encoding="utf-8") as f:
                 existing_meta = json.load(f)
         except Exception:
             pass
@@ -533,18 +393,22 @@ def _save_finetuned_cache(model: "WeatherLSTM", lat: float, lon: float) -> None:
         "updated_at": now_str,
         "ttl_days": CACHE_TTL_DAYS,
     }
-    fd_meta, tmp_meta = tempfile.mkstemp(dir=FINETUNED_DIR, suffix=".tmp", prefix="ft_meta_")
+    fd_m, tmp_meta = tempfile.mkstemp(dir=FINETUNED_DIR, suffix=".json.tmp", prefix="meta_")
     try:
-        with os.fdopen(fd_meta, "w", encoding="utf-8") as f:
+        with os.fdopen(fd_m, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
+            f.write("\n")
         os.replace(tmp_meta, meta_path)
     except Exception:
         if os.path.exists(tmp_meta):
-            os.remove(tmp_meta)
+            try:
+                os.remove(tmp_meta)
+            except OSError:
+                pass
         raise
 
-    # Clean up any legacy compressed file (.pth.gz) if it exists
-    gz_path = os.path.join(FINETUNED_DIR, f"finetuned_{_coord_key(lat, lon)}.pth.gz")
+    # Clean up legacy compressed file (.pth.gz) if it exists
+    gz_path = os.path.join(FINETUNED_DIR, f"finetuned_{coord_key(lat, lon)}.pth.gz")
     if os.path.exists(gz_path):
         try:
             os.remove(gz_path)
@@ -552,34 +416,59 @@ def _save_finetuned_cache(model: "WeatherLSTM", lat: float, lon: float) -> None:
         except OSError:
             pass
 
-    print(f"Fine-tuned weights cached (float16, atomic): {pt_path}")
+    print(f"Fine-tuned weights cached: {pt_path}")
 
 
-def _load_finetuned_cache(lat: float, lon: float) -> "WeatherLSTM | None":
-    """Load cached fine-tuned weights if they exist and are fresh."""
-    if not _is_cache_fresh(lat, lon):
+def _load_finetuned_cache(
+    lat: float,
+    lon: float,
+    min_updated_at: datetime.datetime | None = None,
+) -> "WeatherLSTM | None":
+    """Load cached fine-tuned weights if they exist, are fresh, and contain only finite values."""
+    if not _is_cache_fresh(lat, lon, min_updated_at=min_updated_at):
         return None
+    pt_path = _finetuned_path(lat, lon)
+    meta_path = _finetuned_meta_path(lat, lon)
     try:
+        with _model_load_lock:
+            cfg = dict(MODEL_CONFIG)
         ft = WeatherLSTM(
-            input_dim=MODEL_CONFIG["input_dim"],
-            hidden_dim=MODEL_CONFIG["hidden_dim"],
-            num_layers=MODEL_CONFIG["num_layers"],
-            output_len=MODEL_CONFIG["output_len"],
-            output_dim=MODEL_CONFIG["output_dim"],
-            dropout=MODEL_CONFIG["dropout"],
+            input_dim=cfg["input_dim"],
+            hidden_dim=cfg["hidden_dim"],
+            num_layers=cfg["num_layers"],
+            output_len=cfg["output_len"],
+            output_dim=cfg["output_dim"],
+            dropout=cfg["dropout"],
+            bidirectional=cfg.get("bidirectional", True),
         )
-        pt_path = _finetuned_path(lat, lon)
         if os.path.exists(pt_path):
             state_dict = torch.load(pt_path, map_location="cpu", weights_only=True)
-            # Convert float16 weights back to float32 for CPU/GPU model consistency during inference
-            float_state_dict = {k: v.float() for k, v in state_dict.items()}
+            if not isinstance(state_dict, dict):
+                raise ValueError("Cached state_dict is not a dict")
+            float_state_dict = {}
+            for k, v in state_dict.items():
+                if not isinstance(v, torch.Tensor):
+                    raise ValueError(f"Cached weight '{k}' is not a Tensor")
+                if v.is_floating_point():
+                    fv = v.float()
+                    if not torch.isfinite(fv).all():
+                        raise ValueError(f"Cached weight tensor '{k}' contains NaN/Inf")
+                    float_state_dict[k] = fv
+                else:
+                    float_state_dict[k] = v
             ft.load_state_dict(float_state_dict)
             ft.eval()
-            print(f"[cache HIT] Loaded fine-tuned float16 weights for lat={lat}, lon={lon}")
+            print(f"[cache HIT] Loaded fine-tuned weights for lat={lat}, lon={lon}")
             return ft
         return None
     except Exception as e:
-        print(f"[cache] Failed to load cached fine-tuned model: {e}")
+        print(f"[cache] Failed to load cached fine-tuned model for ({lat}, {lon}): {e}. Removing corrupt cache files.")
+        for bad_path in (pt_path, meta_path):
+            if os.path.exists(bad_path):
+                try:
+                    os.remove(bad_path)
+                except OSError:
+                    pass
         return None
 
 
@@ -588,47 +477,150 @@ def _load_finetuned_cache(lat: float, lon: float) -> "WeatherLSTM | None":
 # ------------------------------------------------------------------ #
 
 
+def _compute_dynamic_epochs(n_samples: int, background: bool) -> int:
+    """Scale fine-tuning epochs based on available training samples.
+
+    Fewer samples = fewer epochs to avoid overfitting on padded data.
+    Background tasks get fewer epochs to yield CPU.
+    """
+    if n_samples <= 1:
+        return 3
+    elif n_samples <= 10:
+        return 5
+    elif n_samples <= 30:
+        return 8
+    else:
+        base = 12
+        return max(4, base // 2) if background else base
+
+
+def _run_fine_tune_on_device(
+    xs: list,
+    ys: list,
+    epochs: int,
+    lr: float,
+    background: bool,
+    heartbeat_cb,
+    run_device: torch.device,
+) -> "WeatherLSTM":
+    """Execute fine-tuning on `run_device` and return the finished model on CPU."""
+    ft_model = _clone_global_model(device=run_device)
+    succeeded = False
+    try:
+        ft_model.train()
+
+        X_t = torch.from_numpy(np.array(xs)).to(run_device)
+        Y_t = torch.from_numpy(np.array(ys)).to(run_device)
+
+        loader = DataLoader(
+            TensorDataset(X_t, Y_t),
+            batch_size=min(16, len(xs)),
+            shuffle=True,
+        )
+
+        optimizer = optim.AdamW(ft_model.parameters(), lr=lr, weight_decay=1e-3)
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-5)
+        criterion = WeightedMSELoss()
+
+        use_amp = run_device.type == "cuda"
+        amp_dtype = gpu_scheduler.select_torch_cuda_dtype(torch) if use_amp else torch.float32
+        use_scaler = use_amp and (amp_dtype == torch.float16)
+        amp_scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_amp else None
+
+        print(f"  [fine-tune] epochs={epochs} (samples={len(xs)}, bg={background}, device={run_device})")
+        for ep in range(epochs):
+            ep_loss = 0.0
+            for bx, by in loader:
+                optimizer.zero_grad(set_to_none=True)
+                autocast_ctx = (
+                    torch.amp.autocast("cuda", enabled=True, dtype=amp_dtype)
+                    if use_amp
+                    else contextlib.nullcontext()
+                )
+                with autocast_ctx:
+                    pred = ft_model(bx)
+                    loss = criterion(pred, by)
+                if not torch.isfinite(loss):
+                    raise ValueError(f"Non-finite fine-tuning loss encountered at epoch {ep + 1}: {loss.item()}")
+                if amp_scaler is not None:
+                    amp_scaler.scale(loss).backward()
+                    amp_scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(ft_model.parameters(), max_norm=1.0)
+                    amp_scaler.step(optimizer)
+                    amp_scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(ft_model.parameters(), max_norm=1.0)
+                    optimizer.step()
+                ep_loss += loss.item()
+                if background:
+                    time.sleep(0.25)
+            scheduler.step()
+            if heartbeat_cb is not None:
+                heartbeat_cb()
+            if background:
+                time.sleep(0.6)
+            print(
+                f"  [fine-tune] epoch {ep+1}/{epochs}  "
+                f"loss={ep_loss/len(loader):.6f}"
+            )
+
+        for name, tensor in ft_model.state_dict().items():
+            if tensor.is_floating_point() and not torch.isfinite(tensor).all():
+                raise ValueError(f"Non-finite weight tensor '{name}' produced during fine-tuning.")
+
+        ft_model.eval()
+        succeeded = True
+    finally:
+        if run_device.type == "cuda":
+            try:
+                if torch.cuda.is_initialized():
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
+            if succeeded:
+                ft_model = ft_model.to("cpu")
+            else:
+                try:
+                    ft_model = ft_model.to("cpu")
+                except Exception:
+                    pass
+    return ft_model
+
+
 def fine_tune_on_recent_data(
     arr_scaled: np.ndarray,
     seq_len: int = 30,
     pred_len: int = 7,
-    epochs: int = 10,
-    lr: float = 5e-4,
+    epochs: int = None,
+    lr: float = 2.5e-4,
     background: bool = False,
+    heartbeat_cb=None,
+    device: torch.device | str | None = None,
+    manager=None,
 ) -> "WeatherLSTM":
     """
     Deep-copy the global model and fine-tune it on recent city data.
-    The global model weights are NEVER mutated.
-
-    Args:
-        arr_scaled  : float32 ndarray [N, 17] of normalised weather + calendar features
-        seq_len     : input window (must match training config)
-        pred_len    : forecast horizon (must match training config)
-        epochs      : light fine-tuning passes (10 by default)
-        lr          : learning rate
-        background  : lower thread priority / yield CPU if background task
-
-    Returns:
-        A fine-tuned WeatherLSTM in eval() mode.
+    The global model weights are NEVER mutated and returned weights are on CPU.
+    Retries once on CPU outside the exception traceback if CUDA OOM occurs.
     """
-    if GLOBAL_MODEL is None:
-        raise RuntimeError("Global model not loaded — call load_pretrained_model() first.")
-
-    ft_model = copy.deepcopy(GLOBAL_MODEL).to(DEVICE)
-    ft_model.train()
-
-    input_dim = arr_scaled.shape[1]
-    output_dim = MODEL_CONFIG.get("output_dim", 12)
+    mgr = gpu_scheduler.get_default_manager() if manager is None else manager
+    run_device = (
+        resolve_runtime_device(background=background, manager=mgr)
+        if device is None
+        else torch.device(device)
+    )
 
     # Build sliding-window samples from the recent array
     xs, ys = [], []
     for i in range(len(arr_scaled) - seq_len - pred_len + 1):
         xs.append(arr_scaled[i: i + seq_len])
-        ys.append(arr_scaled[i + seq_len: i + seq_len + pred_len, :output_dim])
+        ys.append(arr_scaled[i + seq_len: i + seq_len + pred_len, :12])
 
     if not xs:
-        # Fewer than seq_len+pred_len rows — use a padded single sample
         print("[fine-tune] Insufficient rows; using padded single-sample mode.")
+        input_dim = arr_scaled.shape[1]
+        output_dim = int(MODEL_CONFIG.get("output_dim", 12))
         x_np = arr_scaled[-seq_len:] if len(arr_scaled) >= seq_len else arr_scaled
         if len(x_np) < seq_len:
             pad = np.zeros((seq_len - len(x_np), input_dim), dtype=np.float32)
@@ -639,43 +631,84 @@ def fine_tune_on_recent_data(
             y_np = np.vstack([y_np, pad])
         xs, ys = [x_np], [y_np]
 
-    X_t = torch.from_numpy(np.array(xs)).to(DEVICE)  # [S, seq_len, 17]
-    Y_t = torch.from_numpy(np.array(ys)).to(DEVICE)  # [S, pred_len, 12]
+    if epochs is None:
+        epochs = min(8, _compute_dynamic_epochs(len(xs), background))
 
-    loader = DataLoader(
-        TensorDataset(X_t, Y_t),
-        batch_size=min(16, len(xs)),
-        shuffle=True,
-    )
+    # Phase 1: run on requested device; exit `except` block before GPU cleanup/retry
+    oom_triggered = False
+    try:
+        return _run_fine_tune_on_device(
+            xs=xs,
+            ys=ys,
+            epochs=epochs,
+            lr=lr,
+            background=background,
+            heartbeat_cb=heartbeat_cb,
+            run_device=run_device,
+        )
+    except Exception as exc:
+        if gpu_scheduler.is_cuda_oom_error(exc, torch_mod=torch, device_type=run_device.type):
+            print(f"[fine-tune] CUDA OOM detected ({exc}); falling back to CPU.")
+            oom_triggered = True
+        else:
+            raise
 
-    optimizer = optim.Adam(ft_model.parameters(), lr=lr)
-    criterion = nn.MSELoss()
-
-    use_amp = DEVICE.type == "cuda"
-    amp_scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-
-    for ep in range(epochs):
-        ep_loss = 0.0
-        for bx, by in loader:
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=use_amp):
-                pred = ft_model(bx)
-                loss = criterion(pred, by)
-            amp_scaler.scale(loss).backward()
-            amp_scaler.step(optimizer)
-            amp_scaler.update()
-            ep_loss += loss.item()
-            if background:
-                time.sleep(0.25) # Yield CPU control to other processes/containers (increased from 0.08)
-        if background:
-            time.sleep(0.6) # Yield CPU control between epochs (increased from 0.3)
-        print(
-            f"  [fine-tune] epoch {ep+1}/{epochs}  "
-            f"loss={ep_loss/len(loader):.6f}"
+    # Phase 2 (outside `except`): traceback frames are cleared; reclaim GPU memory & retry on CPU
+    if oom_triggered:
+        gc.collect()
+        mgr.mark_oom_fallback(reason="cuda_oom")
+        return _run_fine_tune_on_device(
+            xs=xs,
+            ys=ys,
+            epochs=epochs,
+            lr=lr,
+            background=background,
+            heartbeat_cb=heartbeat_cb,
+            run_device=torch.device("cpu"),
         )
 
-    ft_model.eval()
-    return ft_model
+
+def _run_inference_on_device(
+    ft_model: "WeatherLSTM",
+    seq_array: np.ndarray,
+    run_device: torch.device,
+) -> np.ndarray:
+    """Run forward inference on `run_device` and return CPU numpy predictions [pred_len, 12]."""
+    infer_model = None
+    try:
+        infer_model = ft_model.to(run_device)
+        infer_model.eval()
+        input_tensor = (
+            torch.from_numpy(seq_array)
+            .unsqueeze(0)
+            .to(run_device)
+        )  # [1, seq_len, 17]
+
+        use_amp = run_device.type == "cuda"
+        amp_dtype = gpu_scheduler.select_torch_cuda_dtype(torch) if use_amp else torch.float32
+        autocast_ctx = (
+            torch.amp.autocast("cuda", enabled=True, dtype=amp_dtype)
+            if use_amp
+            else contextlib.nullcontext()
+        )
+
+        with torch.inference_mode():
+            with autocast_ctx:
+                outputs = infer_model(input_tensor)     # [1, 7, 12]
+            scaled_preds = outputs[0].float().cpu().numpy()  # [7, 12]
+        return scaled_preds
+    finally:
+        if run_device.type == "cuda":
+            try:
+                if torch.cuda.is_initialized():
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
+            target = infer_model if infer_model is not None else ft_model
+            try:
+                target.to("cpu")
+            except Exception:
+                pass
 
 
 # ------------------------------------------------------------------ #
@@ -688,21 +721,14 @@ def _run_full_retrain_for_new_city(lat: float, lon: float) -> None:
     Run train_city.py inside the container to update the global model
     with 365 days of data from the new city.
 
-    train_city.py:
-    - Downloads 365 days of historical data for (lat, lon) only
-    - Continues training from existing global model weights (low LR)
-    - Saves updated weights to pretrained/global_weather_model.pth
-    - Registers the new city in training_cities.json
-
-    Executed in a daemon thread so it does not block the HTTP response.
-    After retraining completes, the global model is reloaded automatically.
+    Caller must hold _retrain_lock; this worker always releases it in finally.
     """
-    with _retrain_lock:
+    try:
         print(
             f"\n[retrain] New city detected (lat={lat}, lon={lon}). "
             f"Starting city-specific retraining via train_city.py...\n"
         )
-        train_script = os.path.join(_BASE, "train_city.py")
+        train_script = os.path.join(BASE_DIR, "train_city.py")
         if not os.path.exists(train_script):
             print(f"[retrain] train_city.py not found at {train_script} — skipping.")
             return
@@ -731,41 +757,51 @@ def _run_full_retrain_for_new_city(lat: float, lon: float) -> None:
             print("[retrain] City retraining timed out after 1 hour.")
         except Exception as e:
             print(f"[retrain] Error during city retraining: {e}")
+    finally:
+        _retrain_lock.release()
 
 
 def _invalidate_cache(lat: float, lon: float) -> None:
     """Delete stale fine-tuned cache files for a coordinate."""
     paths = [
         _finetuned_path(lat, lon),
-        os.path.join(FINETUNED_DIR, f"finetuned_{_coord_key(lat, lon)}.pth.gz"),
+        os.path.join(FINETUNED_DIR, f"finetuned_{coord_key(lat, lon)}.pth.gz"),
         _finetuned_meta_path(lat, lon),
         get_data_path(lat, lon) + ".pred"
     ]
     for path in paths:
         if os.path.exists(path):
-            os.remove(path)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
-def trigger_new_city_retrain(lat: float, lon: float) -> None:
+def trigger_new_city_retrain(lat: float, lon: float) -> bool:
     """
-    Spawn a background thread to retrain the global model for a new city.
-    Returns immediately so the current request can still be served using
-    the existing global model.
+    Atomically acquire _retrain_lock and spawn a background thread to retrain
+    the global model for a new city.
+    Returns True if retraining started, False if skipped or already running.
     """
     if os.environ.get("ML_SERVICE_ROLE", "active") == "background":
         print("[retrain] Skipping new-city retraining on read-only background pod.")
-        return
-    if _retrain_lock.locked():
+        return False
+    if not _retrain_lock.acquire(blocking=False):
         print("[retrain] Retraining already in progress — skipping duplicate trigger.")
-        return
-    t = threading.Thread(
-        target=_run_full_retrain_for_new_city,
-        args=(lat, lon),
-        daemon=True,
-        name="retrain-new-city",
-    )
-    t.start()
+        return False
+    try:
+        t = threading.Thread(
+            target=_run_full_retrain_for_new_city,
+            args=(lat, lon),
+            daemon=True,
+            name="retrain-new-city",
+        )
+        t.start()
+    except Exception:
+        _retrain_lock.release()
+        raise
     print(f"[retrain] Background retraining started for lat={lat}, lon={lon}")
+    return True
 
 
 # ------------------------------------------------------------------ #
@@ -790,167 +826,19 @@ def train_model(lat: float, lon: float):
 # ------------------------------------------------------------------ #
 
 
-def scrape_last_30_days_daily_data(lat: float, lon: float):
-    """
-    Fetches daily weather data from the last 90 days using the Open-Meteo Archive API.
-    Uses Forecast API past_days parameter as a robust fallback.
-    If both fail, falls back to reading from local cached csv.
-    """
-    hist_path = get_data_path(lat, lon) + ".hist"
-    if is_file_fresh(hist_path):
-        print(f"[cache HIT] Fresh daily history exists at {hist_path}, loading directly.")
-        df_hist = pd.read_csv(hist_path)
-        df_hist["date"] = pd.to_datetime(df_hist["date"])
-        return df_hist
-
-    today = datetime.date.today()
-    # Fetch past 95 days to ensure we have at least 90 clean daily records
-    start_date = (today - datetime.timedelta(days=95)).strftime("%Y-%m-%d")
-    end_date = (today - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-
-    url = OPEN_METEO_ARCHIVE_URL
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "start_date": start_date,
-        "end_date": end_date,
-        "daily": OPEN_METEO_DAILY_PARAM,
-        "timezone": "auto"
-    }
-
-    print(
-        f"Fetching last 90 days of daily history for lat={lat}, lon={lon}...")
-    
-    try:
-        response = get_with_rate_limit(url, params, timeout=15)
-        if response.status_code != 200:
-            raise requests.RequestException(f"Archive API failed with status {response.status_code}")
-    except Exception as e:
-        print(f"Warning: Archive API failed: {e}. Falling back to Forecast API (past_days)...")
-        url = OPEN_METEO_FORECAST_URL
-        params = {
-            "latitude": lat,
-            "longitude": lon,
-            "daily": OPEN_METEO_DAILY_PARAM,
-            "past_days": 90,
-            "timezone": "auto"
-        }
-        try:
-            response = get_with_rate_limit(url, params, timeout=15)
-            response.raise_for_status()
-        except Exception as e2:
-            print(f"Warning: Forecast API failed: {e2}. Falling back to local cache...")
-            df_cache = get_cached_weather_data(lat, lon, 90)
-            if not df_cache.empty:
-                print(f"[fallback cache success] Retrieved data from cached CSV for ({lat}, {lon})")
-                df_cache = df_cache.tail(90).reset_index(drop=True)
-                _atomic_to_csv(df_cache, hist_path)
-                return df_cache
-            else:
-                raise e2
-
-    daily = response.json().get("daily", {})
-    df = pd.DataFrame({
-        "date": pd.to_datetime(daily.get("time")),
-        "temp_mean": daily.get("temperature_2m_mean"),
-        "temp_max": daily.get("temperature_2m_max"),
-        "temp_min": daily.get("temperature_2m_min"),
-        "humidity_mean": daily.get("relative_humidity_2m_mean"),
-        "precipitation": daily.get("precipitation_sum"),
-        "wind_speed": daily.get("wind_speed_10m_max"),
-        "shortwave_radiation": daily.get("shortwave_radiation_sum"),
-        "dew_point": daily.get("dew_point_2m_mean"),
-        "snowfall": daily.get("snowfall_sum"),
-        "wind_gusts": daily.get("wind_gusts_10m_max"),
-        "soil_temp": daily.get("soil_temperature_0_to_7cm_mean"),
-        "soil_moisture": daily.get("soil_moisture_0_to_7cm_mean")
-    })
-
-    df = df.ffill().bfill().dropna()
-    df = df.tail(90)  # Take exact last 90 days
-
-    # Save the daily history for plotting (atomic write)
-    _atomic_to_csv(df, hist_path)
-    return df
-
-
-def fetch_daily_forecast(lat: float, lon: float, df_hist: pd.DataFrame = None):
-    """
-    Fetches the 7-day daily forecast from Open-Meteo.
-    If it fails, generates a fallback physical forecast from df_hist.
-    """
-    url = OPEN_METEO_FORECAST_URL
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "daily": OPEN_METEO_DAILY_PARAM,
-        "timezone": "auto"
-    }
-    try:
-        response = get_with_rate_limit(url, params, timeout=15)
-        response.raise_for_status()
-        daily = response.json().get("daily", {})
-        return pd.DataFrame({
-            "date": pd.to_datetime(daily.get("time")),
-            "temp_mean": daily.get("temperature_2m_mean"),
-            "temp_max": daily.get("temperature_2m_max"),
-            "temp_min": daily.get("temperature_2m_min"),
-            "humidity_mean": daily.get("relative_humidity_2m_mean"),
-            "precipitation": daily.get("precipitation_sum"),
-            "wind_speed": daily.get("wind_speed_10m_max"),
-            "shortwave_radiation": daily.get("shortwave_radiation_sum"),
-            "dew_point": daily.get("dew_point_2m_mean"),
-            "snowfall": daily.get("snowfall_sum"),
-            "wind_gusts": daily.get("wind_gusts_10m_max"),
-            "soil_temp": daily.get("soil_temperature_0_to_7cm_mean"),
-            "soil_moisture": daily.get("soil_moisture_0_to_7cm_mean")
-        })
-    except Exception as e:
-        print(f"Warning: Forecast API failed for physical forecast: {e}. Generating fallback forecast...")
-        if df_hist is not None and not df_hist.empty:
-            last_date = df_hist["date"].max()
-            fallback_dates = [last_date + datetime.timedelta(days=i) for i in range(1, 8)]
-            avg_temp = df_hist["temp_mean"].tail(7).mean()
-            avg_temp_max = df_hist["temp_max"].tail(7).mean()
-            avg_temp_min = df_hist["temp_min"].tail(7).mean()
-            avg_hum = df_hist["humidity_mean"].tail(7).mean()
-            avg_prec = df_hist["precipitation"].tail(7).mean()
-            avg_wind = df_hist["wind_speed"].tail(7).mean()
-            avg_rad = df_hist["shortwave_radiation"].tail(7).mean()
-            avg_dew_point = df_hist["dew_point"].tail(7).mean() if "dew_point" in df_hist.columns else avg_temp - ((100 - avg_hum)/5)
-            avg_snowfall = df_hist["snowfall"].tail(7).mean() if "snowfall" in df_hist.columns else 0.0
-            avg_wind_gusts = df_hist["wind_gusts"].tail(7).mean() if "wind_gusts" in df_hist.columns else avg_wind * 1.3
-            avg_soil_temp = df_hist["soil_temp"].tail(7).mean() if "soil_temp" in df_hist.columns else avg_temp
-            avg_soil_moisture = df_hist["soil_moisture"].tail(7).mean() if "soil_moisture" in df_hist.columns else 0.25
-            return pd.DataFrame({
-                "date": pd.to_datetime(fallback_dates),
-                "temp_mean": [avg_temp + np.random.uniform(-1, 1) for _ in range(7)],
-                "temp_max": [avg_temp_max + np.random.uniform(-1, 1) for _ in range(7)],
-                "temp_min": [avg_temp_min + np.random.uniform(-1, 1) for _ in range(7)],
-                "humidity_mean": [np.clip(avg_hum + np.random.uniform(-5, 5), 0, 100) for _ in range(7)],
-                "precipitation": [np.clip(avg_prec + np.random.uniform(-1, 1), 0, None) for _ in range(7)],
-                "wind_speed": [np.clip(avg_wind + np.random.uniform(-2, 2), 0, None) for _ in range(7)],
-                "shortwave_radiation": [np.clip(avg_rad + np.random.uniform(-10, 10), 0, None) for _ in range(7)],
-                "dew_point": [avg_dew_point + np.random.uniform(-1, 1) for _ in range(7)],
-                "snowfall": [np.clip(avg_snowfall + np.random.uniform(-0.5, 0.5), 0, None) for _ in range(7)],
-                "wind_gusts": [np.clip(avg_wind_gusts + np.random.uniform(-3, 3), 0, None) for _ in range(7)],
-                "soil_temp": [avg_soil_temp + np.random.uniform(-1, 1) for _ in range(7)],
-                "soil_moisture": [np.clip(avg_soil_moisture + np.random.uniform(-0.02, 0.02), 0, 1) for _ in range(7)]
-            })
-        else:
-            raise e
+# scrape, rate limit, and forecast API helpers are imported from weather_api
 
 
 _active_bg_updates = set()
 _bg_update_lock = threading.Lock()
 
 def trigger_background_prediction_update(lat: float, lon: float):
-    coord_key = _coord_key(lat, lon)
+    ck = coord_key(lat, lon)
     with _bg_update_lock:
-        if coord_key in _active_bg_updates:
-            print(f"[background-update] Update already in progress for {coord_key} — skipping trigger.")
+        if ck in _active_bg_updates:
+            print(f"[background-update] Update already in progress for {ck} — skipping trigger.")
             return
-        _active_bg_updates.add(coord_key)
+        _active_bg_updates.add(ck)
         
     def run_update():
         try:
@@ -961,101 +849,130 @@ def trigger_background_prediction_update(lat: float, lon: float):
             print(f"[background-update] Error during background prediction update for lat={lat}, lon={lon}: {e}")
         finally:
             with _bg_update_lock:
-                _active_bg_updates.discard(coord_key)
+                _active_bg_updates.discard(ck)
 
     t = threading.Thread(
         target=run_update,
         daemon=True,
-        name=f"bg-update-{coord_key}"
+        name=f"bg-update-{ck}"
     )
     t.start()
     print(f"[background-update] Spawned thread to update predictions for lat={lat}, lon={lon}")
 
 
 def trigger_ai_insights(lat: float, lon: float, df_forecast=None):
-    # Find closest city name
-    city_name = "Unknown City"
-    if _TRAINING_COORDS:
-        min_dist = float("inf")
-        for c in _TRAINING_COORDS:
+    # Find closest training city within 50 km, else fall back to coordinate label
+    lat_r = round(float(lat), 2) + 0.0
+    lon_r = round(float(lon), 2) + 0.0
+    city_name = f"Location ({lat_r}, {lon_r})"
+    with _model_load_lock:
+        coords_snapshot = list(_TRAINING_COORDS)
+    if coords_snapshot:
+        min_dist_km = float("inf")
+        best_name = None
+        for c in coords_snapshot:
             if "lat" in c and "lon" in c:
-                dist = np.sqrt((c["lat"] - lat) ** 2 + (c["lon"] - lon) ** 2)
-                if dist < min_dist:
-                    min_dist = dist
-                    city_name = c.get("name", "Unknown City")
+                dist_km = haversine_km(lat, lon, float(c["lat"]), float(c["lon"]))
+                if dist_km < min_dist_km:
+                    min_dist_km = dist_km
+                    best_name = c.get("name")
+        if best_name and min_dist_km <= 50.0:
+            city_name = str(best_name)
+    city_name = city_name.strip()[:100] or f"Location ({lat_r}, {lon_r})"
 
     role = os.environ.get("ML_SERVICE_ROLE", "active")
     priority = "high" if role == "active" else "low"
 
-    ai_host = os.environ.get("AI_HOST", "scalable-ai-service")
-    ai_bg_host = os.environ.get("AI_BG_HOST", "scalable-ai-service-background")
-    ai_port = os.environ.get("AI_PORT", "8010")
-    target_host = ai_host if priority == "high" else ai_bg_host
-    target_url = f"http://{target_host}:{ai_port}/api/ai/trigger"
+    print(f"[trigger-ai] Forecasting finished for {city_name} ({lat}, {lon}). Triggering AI background and normal services with priority={priority}...")
 
-    print(
-        f"[trigger-ai] Forecasting finished for {city_name} ({lat}, {lon}). "
-        f"Triggering {target_host}:{ai_port} with priority={priority}..."
-    )
+    # 4 insight types (temperature, humidity, precipitation, wind_radiation)
+    types = ["temperature", "humidity", "precipitation", "wind-radiation"]
 
-    insight_types = ["temperature", "humidity", "precipitation", "wind_radiation"]
+    def _extract_sig_vals(df_obj, col_name: str):
+        if col_name not in df_obj.columns:
+            return []
+        out = []
+        for val in df_obj[col_name]:
+            if val is not None and not isinstance(val, bool) and not pd.isna(val):
+                try:
+                    fval = float(val)
+                    if np.isfinite(fval):
+                        out.append(f"{round(fval, 2) + 0.0}")
+                except (ValueError, TypeError):
+                    pass
+        return out
 
     def get_forecast_signature(type_name: str, df) -> str:
-        if df is None or not isinstance(df, pd.DataFrame):
+        if df is None:
+            return ""
+        if not isinstance(df, pd.DataFrame):
             return ""
         normalized_type = type_name.replace("-", "_").lower().strip()
+        if normalized_type == "wind_radiation":
+            wind_vals = _extract_sig_vals(df, "ml_pred_wind_speed")
+            _rad_env = os.environ.get("AI_INCLUDE_RAD_SIGNATURE", "true").strip().lower()
+            if _rad_env not in ("0", "false", "no", "off"):
+                rad_vals = _extract_sig_vals(df, "ml_pred_shortwave_radiation")
+                if not wind_vals and not rad_vals:
+                    return ""
+                if rad_vals:
+                    return f"{','.join(wind_vals)}|rad:{','.join(rad_vals)}"
+            return ",".join(wind_vals)
         keys_map = {
             "temperature": "ml_pred",
             "humidity": "ml_pred_humidity",
             "precipitation": "ml_pred_precipitation",
-            "wind_radiation": "ml_pred_wind_speed",
         }
         col = keys_map.get(normalized_type, "ml_pred")
-        if col not in df.columns:
-            return ""
-        vals = []
-        for val in df[col]:
-            if val is not None and not pd.isna(val):
-                try:
-                    vals.append(f"{round(float(val), 2)}")
-                except (ValueError, TypeError):
-                    pass
-        return ",".join(vals)
+        return ",".join(_extract_sig_vals(df, col))
 
-    # Run in a background thread so inference response is never blocked
+    # Run on bounded ThreadPoolExecutor so triggers remain non-blocking and bounded
     def run_triggers():
-        for insight_type in insight_types:
+        split_services = os.environ.get("AI_SPLIT_SERVICES", "false").lower() == "true"
+        ai_port = os.environ.get("AI_PORT", "8010")
+        ai_host = os.environ.get("AI_HOST", "scalable-ai-service")
+        ai_bg_host = os.environ.get("AI_BG_HOST", "scalable-ai-service-background")
+        sess = _get_trigger_session()
+
+        for t in types:
             sig = ""
             try:
-                sig = get_forecast_signature(insight_type, df_forecast)
+                sig = get_forecast_signature(t, df_forecast)
             except Exception as e:
-                print(f"[trigger-ai] Failed to calculate signature for {insight_type}: {e}")
+                print(f"[trigger-ai] Failed to calculate signature for {t}: {e}")
+
+            payload = {
+                "city": city_name,
+                "latitude": lat,
+                "longitude": lon,
+                "priority": priority,
+                "forecast_signature": sig or None,
+            }
+
+            if split_services:
+                bg_url = f"http://scalable-ai-service-background-{t}:{ai_port}/api/ai/trigger"
+                normal_url = f"http://scalable-ai-service-{t}:{ai_port}/api/ai/trigger"
+            else:
+                payload["insight_type"] = t.replace("-", "_")
+                bg_url = f"http://{ai_bg_host}:{ai_port}/api/ai/trigger"
+                normal_url = f"http://{ai_host}:{ai_port}/api/ai/trigger"
 
             try:
-                resp = requests.post(
-                    target_url,
-                    json={
-                        "city": city_name,
-                        "latitude": lat,
-                        "longitude": lon,
-                        "priority": priority,
-                        "insight_type": insight_type,
-                        "forecast_signature": sig,
-                    },
-                    timeout=3.0,
-                )
-                print(
-                    f"[trigger-ai] Triggered {target_host} ({insight_type}): HTTP {resp.status_code}"
-                )
+                resp = sess.post(bg_url, json=payload, timeout=3.0)
+                print(f"[trigger-ai] Triggered bg {t} service: HTTP {resp.status_code}")
             except Exception as ex:
-                print(
-                    f"[trigger-ai] Failed to trigger {target_host} ({insight_type}) at {target_url}: {ex}"
-                )
+                print(f"[trigger-ai] Failed to trigger bg {t} service at {bg_url}: {ex}")
 
-    t = threading.Thread(
-        target=run_triggers, daemon=True, name=f"trigger-ai-{_coord_key(lat, lon)}"
-    )
-    t.start()
+            try:
+                resp = sess.post(normal_url, json=payload, timeout=3.0)
+                print(f"[trigger-ai] Triggered normal {t} service: HTTP {resp.status_code}")
+            except Exception as ex:
+                print(f"[trigger-ai] Failed to trigger normal {t} service at {normal_url}: {ex}")
+
+    try:
+        _trigger_executor.submit(run_triggers)
+    except RuntimeError as ex:
+        print(f"[trigger-ai] Could not schedule AI trigger for {coord_key(lat, lon)}: {ex}")
 
 
 # ------------------------------------------------------------------ #
@@ -1063,7 +980,7 @@ def trigger_ai_insights(lat: float, lon: float, df_forecast=None):
 # ------------------------------------------------------------------ #
 
 
-def make_predictions(lat: float, lon: float, background: bool = False, force_refresh: bool = False):
+def make_predictions(lat: float, lon: float, background: bool = False, force_refresh: bool = False, lock_held: bool = False):
     """
     Full prediction pipeline:
 
@@ -1081,30 +998,38 @@ def make_predictions(lat: float, lon: float, background: bool = False, force_ref
         DataFrame with columns: date, temp_mean, humidity_mean, precipitation,
         ml_pred, ml_pred_humidity, ml_pred_precipitation
     """
-    if GLOBAL_MODEL is None or SCALER is None:
-        load_pretrained_model()
+    with _model_load_lock:
+        if GLOBAL_MODEL is None or SCALER is None:
+            load_pretrained_model()
         if GLOBAL_MODEL is None or SCALER is None:
             raise RuntimeError(
                 "Pre-trained PyTorch model or scaler parameters not loaded."
             )
+        active_scaler = copy.deepcopy(SCALER)
+        active_config = dict(MODEL_CONFIG)
 
     pred_path = get_data_path(lat, lon) + ".pred"
     if os.path.exists(pred_path) and not force_refresh:
         is_fresh = is_file_fresh(pred_path, max_age_seconds=86400)
-        if is_fresh:
-            print(f"[cache HIT] Fresh forecast prediction exists at {pred_path}, loading directly.")
+        try:
             df_pred = pd.read_csv(pred_path)
+            if df_pred.empty or "date" not in df_pred.columns:
+                raise ValueError("Cached prediction CSV is empty or missing 'date' column")
             df_pred["date"] = pd.to_datetime(df_pred["date"])
+            if is_fresh:
+                print(f"[cache HIT] Fresh forecast prediction exists at {pred_path}, loading directly.")
+            else:
+                print(
+                    f"[cache STALE] Stale forecast prediction exists at {pred_path} (> 1 day old). "
+                    f"Loading instantly and triggering background update..."
+                )
+                trigger_background_prediction_update(lat, lon)
             return df_pred
-        else:
-            print(f"[cache STALE] Stale forecast prediction exists at {pred_path} (> 1 day old). Loading instantly and triggering background update...")
-            trigger_background_prediction_update(lat, lon)
-            df_pred = pd.read_csv(pred_path)
-            df_pred["date"] = pd.to_datetime(df_pred["date"])
-            return df_pred
+        except (OSError, pd.errors.EmptyDataError, ValueError, KeyError) as e:
+            print(f"[cache WARN] Failed to read cached prediction {pred_path}: {e}. Recomputing...")
 
-    seq_len = MODEL_CONFIG.get("seq_len", 30)
-    pred_len = MODEL_CONFIG.get("output_len", 7)
+    seq_len = active_config.get("seq_len", 30)
+    pred_len = active_config.get("output_len", 7)
 
     # ---- 1. New-city detection ----------------------------------
     if not _is_known_city(lat, lon):
@@ -1123,274 +1048,250 @@ def make_predictions(lat: float, lon: float, background: bool = False, force_ref
         )
 
     # ---- 3. Scale data ------------------------------------------
-    arr = _scale_df(df_hist)  # [N, 17]
+    arr = scale_dataframe(df_hist, active_scaler)  # [N, 17]
 
     # ---- 4. Get fine-tuned model (cache or fresh fine-tune) -----
+    ck = coord_key(lat, lon)
     ft_model = None if force_refresh else _load_finetuned_cache(lat, lon)
+    used_global_fallback = False
+    owns_lock = False
 
-    if ft_model is None:
-        with fine_tune_lock:
-            # Double check inside the lock (respecting force_refresh)
-            ft_model = None if force_refresh else _load_finetuned_cache(lat, lon)
-            if ft_model is None:
-                print(
-                    f"[cache MISS] Fine-tuning global model on last {len(df_hist)} days "
-                    f"for lat={lat}, lon={lon}..."
-                )
-                ft_model = fine_tune_on_recent_data(
-                    arr_scaled=arr,
-                    seq_len=seq_len,
-                    pred_len=pred_len,
-                    epochs=10,
-                    lr=5e-4,
-                    background=background,
-                )
-                _save_finetuned_cache(ft_model, lat, lon)
+    try:
+        if ft_model is None:
+            # Try to claim the city lock for fine-tuning (unless caller already holds it)
+            pre_claim_ts = utc_now()
+            claimed = (
+                True
+                if lock_held
+                else ml_lock.try_claim_city(ck, pod_id=POD_ID, force_reclaim=True)
+            )
+
+            if claimed:
+                owns_lock = not lock_held
+                # RLock with timeout to prevent indefinite blocking
+                acquired = fine_tune_lock.acquire(timeout=300)
+                if not acquired:
+                    if lock_held:
+                        raise TimeoutError(f"Timed out waiting for fine_tune_lock for {ck}")
+                    print(f"[fine-tune] Timed out waiting for fine_tune_lock for {ck}. Using global model.")
+                    if owns_lock:
+                        ml_lock.release_city(ck, status="pending", pod_id=POD_ID)
+                        owns_lock = False
+                    used_global_fallback = True
+                    ft_model = _clone_global_model()
+                else:
+                    try:
+                        # Double check inside the lock
+                        ft_model = None if force_refresh else _load_finetuned_cache(lat, lon)
+                        if ft_model is None:
+                            print(
+                                f"[cache MISS] Fine-tuning global model on last {len(df_hist)} days "
+                                f"for lat={lat}, lon={lon}..."
+                            )
+                            run_device = resolve_runtime_device(
+                                background=background,
+                                model_config=active_config,
+                            )
+                            ft_model = fine_tune_on_recent_data(
+                                arr_scaled=arr,
+                                seq_len=seq_len,
+                                pred_len=pred_len,
+                                background=background,
+                                heartbeat_cb=lambda: ml_lock.heartbeat_city(ck, pod_id=POD_ID),
+                                device=run_device,
+                            )
+                            _save_finetuned_cache(ft_model, lat, lon)
+                    finally:
+                        fine_tune_lock.release()
             else:
-                ft_model = ft_model.to(DEVICE)
-    else:
-        # Move cached model to inference device
-        ft_model = ft_model.to(DEVICE)
+                # Another pod is fine-tuning this city — poll for cached result
+                print(f"[city_lock] City {ck} is being fine-tuned by another pod. Polling for result...")
+                min_ts = None
+                if force_refresh:
+                    peer_status = ml_lock.get_city_status(ck)
+                    peer_started = None
+                    if peer_status and peer_status.get("status") == "in_progress":
+                        peer_started = ml_lock._parse_lock_ts(peer_status.get("started_at"))
+                    elif peer_status and peer_status.get("status") == "completed":
+                        peer_completed = ml_lock._parse_lock_ts(peer_status.get("completed_at"))
+                        if peer_completed is not None and peer_completed >= pre_claim_ts.replace(microsecond=0):
+                            peer_started = ml_lock._parse_lock_ts(peer_status.get("started_at"))
+                    min_ts = peer_started if peer_started is not None else pre_claim_ts
+                # Exponential backoff polling: 2s, 4s, 6s, 8s, 10s (capped)
+                poll_wait = 2.0
+                max_poll_time = 300  # 5 min
+                elapsed = 0.0
+                while elapsed < max_poll_time:
+                    time.sleep(poll_wait)
+                    elapsed += poll_wait
+                    poll_wait = min(poll_wait + 2.0, 10.0)
+                    ft_model = _load_finetuned_cache(lat, lon, min_updated_at=min_ts)
+                    if ft_model is not None:
+                        print(f"[city_lock] Got fine-tuned result from other pod for {ck} after {elapsed:.0f}s")
+                        break
+                    # Check if the lock was released
+                    status_info = ml_lock.get_city_status(ck)
+                    if status_info and status_info["status"] not in ("in_progress",):
+                        ft_model = _load_finetuned_cache(lat, lon, min_updated_at=min_ts)
+                        break
 
-    # ---- 5. Inference -------------------------------------------
-    print("Running fine-tuned LSTM inference on 30-day sequence...")
-    input_tensor = (
-        torch.from_numpy(arr[-seq_len:])
-        .unsqueeze(0)
-        .to(DEVICE)
-    )  # [1, seq_len, 17]
+                if ft_model is None:
+                    # Timed out or peer failed — attempt to reclaim distributed lock before local fine-tune
+                    print(f"[city_lock] Timed out waiting for {ck}. Attempting fallback claim...")
+                    if not lock_held:
+                        try:
+                            if ml_lock.try_claim_city(ck, pod_id=POD_ID, force_reclaim=force_refresh):
+                                owns_lock = True
+                            else:
+                                # Another pod reclaimed it — reload cache or fall back to global model
+                                ft_model = _load_finetuned_cache(lat, lon, min_updated_at=min_ts)
+                                if ft_model is None:
+                                    print(f"[city_lock] Peer holds lock for {ck}; using global model fallback.")
+                                    used_global_fallback = True
+                                    ft_model = _clone_global_model()
+                        except Exception as ex:
+                            print(f"[city_lock] Fallback claim failed for {ck}: {ex}")
+                    if ft_model is None:
+                        acquired = fine_tune_lock.acquire(timeout=300)
+                        if acquired:
+                            try:
+                                ft_model = _load_finetuned_cache(lat, lon, min_updated_at=min_ts)
+                                if ft_model is None:
+                                    run_device = resolve_runtime_device(
+                                        background=background,
+                                        model_config=active_config,
+                                    )
+                                    ft_model = fine_tune_on_recent_data(
+                                        arr_scaled=arr,
+                                        seq_len=seq_len,
+                                        pred_len=pred_len,
+                                        background=background,
+                                        heartbeat_cb=lambda: ml_lock.heartbeat_city(ck, pod_id=POD_ID) if owns_lock else None,
+                                        device=run_device,
+                                    )
+                                    _save_finetuned_cache(ft_model, lat, lon)
+                            finally:
+                                fine_tune_lock.release()
+                        else:
+                            print(f"[fine-tune] Lock timeout during fallback for {ck}. Using global model.")
+                            used_global_fallback = True
+                            ft_model = _clone_global_model()
 
-    with torch.no_grad():
-        outputs = ft_model(input_tensor)     # [1, 7, 12]
-        scaled_preds = outputs[0].cpu().numpy()  # [7, 12]
+        # ---- 5. Inference -------------------------------------------
+        print("Running fine-tuned LSTM inference on 30-day sequence...")
+        infer_device = resolve_runtime_device(
+            background=background,
+            model_config=active_config,
+        )
+        seq_input = arr[-seq_len:]
+        infer_oom_triggered = False
+        try:
+            scaled_preds = _run_inference_on_device(ft_model, seq_input, infer_device)
+        except Exception as exc:
+            if gpu_scheduler.is_cuda_oom_error(exc, torch_mod=torch, device_type=infer_device.type):
+                print(f"[inference] CUDA OOM detected ({exc}); falling back to CPU.")
+                infer_oom_triggered = True
+            else:
+                raise
 
-    # ---- 6. Inverse-scale predictions ---------------------------
-    pred_temp = scaled_preds[:, 0] * SCALER["temp_std"] + SCALER["temp_mean"]
-    pred_temp_max = scaled_preds[:, 1] * SCALER["temp_max_std"] + SCALER["temp_max"]
-    pred_temp_min = scaled_preds[:, 2] * SCALER["temp_min_std"] + SCALER["temp_min"]
-    pred_humidity = scaled_preds[:, 3] * SCALER["humidity_std"] + SCALER["humidity_mean"]
-    pred_precipitation = np.clip(
-        scaled_preds[:, 4] * SCALER["precipitation_std"] + SCALER["precipitation_mean"],
-        0, None,
-    )
-    pred_wind_speed = np.clip(
-        scaled_preds[:, 5] * SCALER["wind_speed_std"] + SCALER["wind_speed"],
-        0, None,
-    )
-    pred_shortwave_radiation = np.clip(
-        scaled_preds[:, 6] * SCALER["shortwave_radiation_std"] + SCALER["shortwave_radiation"],
-        0, None,
-    )
-    pred_dew_point = scaled_preds[:, 7] * SCALER["dew_point_std"] + SCALER["dew_point"]
-    pred_snowfall = np.clip(
-        scaled_preds[:, 8] * SCALER["snowfall_std"] + SCALER["snowfall"],
-        0, None,
-    )
-    pred_wind_gusts = np.clip(
-        scaled_preds[:, 9] * SCALER["wind_gusts_std"] + SCALER["wind_gusts"],
-        0, None,
-    )
-    pred_soil_temp = scaled_preds[:, 10] * SCALER["soil_temp_std"] + SCALER["soil_temp"]
-    pred_soil_moisture = np.clip(
-        scaled_preds[:, 11] * SCALER["soil_moisture_std"] + SCALER["soil_moisture"],
-        0, 1.0,
-    )
+        if infer_oom_triggered:
+            # Outside `except`: traceback frames are cleared; move weights off GPU,
+            # poison scheduler onto CPU, and retry inference locally so ml_lock completes.
+            try:
+                ft_model = ft_model.to("cpu")
+            finally:
+                gc.collect()
+                gpu_scheduler.get_default_manager().mark_oom_fallback(reason="cuda_oom")
+            scaled_preds = _run_inference_on_device(ft_model, seq_input, torch.device("cpu"))
 
-    # ---- 7. Fetch Open-Meteo physical forecast ------------------
-    df_forecast = fetch_daily_forecast(lat, lon, df_hist)
-    df_forecast = df_forecast.head(pred_len).reset_index(drop=True)
+        # ---- 6. Inverse-scale predictions ---------------------------
+        preds = inverse_scale_predictions(scaled_preds, active_scaler)
 
-    df_forecast["ml_pred"] = pred_temp[: len(df_forecast)]
-    df_forecast["ml_pred_max"] = pred_temp_max[: len(df_forecast)]
-    df_forecast["ml_pred_min"] = pred_temp_min[: len(df_forecast)]
-    df_forecast["ml_pred_humidity"] = pred_humidity[: len(df_forecast)]
-    df_forecast["ml_pred_precipitation"] = pred_precipitation[: len(df_forecast)]
-    df_forecast["ml_pred_wind_speed"] = pred_wind_speed[: len(df_forecast)]
-    df_forecast["ml_pred_shortwave_radiation"] = pred_shortwave_radiation[: len(df_forecast)]
-    df_forecast["ml_pred_dew_point"] = pred_dew_point[: len(df_forecast)]
-    df_forecast["ml_pred_snowfall"] = pred_snowfall[: len(df_forecast)]
-    df_forecast["ml_pred_wind_gusts"] = pred_wind_gusts[: len(df_forecast)]
-    df_forecast["ml_pred_soil_temp"] = pred_soil_temp[: len(df_forecast)]
-    df_forecast["ml_pred_soil_moisture"] = pred_soil_moisture[: len(df_forecast)]
+        # ---- 7. Fetch Open-Meteo physical forecast ------------------
+        df_forecast = fetch_daily_forecast(lat, lon, df_hist)
+        df_forecast = df_forecast.head(pred_len).reset_index(drop=True)
 
-    # Save the prediction result atomically for plotting and subsequent cache hits
-    _atomic_to_csv(df_forecast, pred_path)
+        # Time-horizon progressive ensemble blending:
+        # Day 1-2: 70% localized ML sequence memory
+        # Day 3-5: 60% balanced blend
+        # Day 6-7: 50% climatological physical NWP anchor
+        horizon_len = len(df_forecast)
+        blend_weights = np.linspace(0.70, 0.50, horizon_len)
 
-    # Trigger AI service cache refresh
-    trigger_ai_insights(lat, lon, df_forecast)
+        for col_name, col_values in preds.items():
+            vals = col_values[:horizon_len]
+            phys_col = None
+            if col_name == "ml_pred" and "temp_mean" in df_forecast.columns:
+                phys_col = "temp_mean"
+            elif col_name == "ml_pred_max" and "temp_max" in df_forecast.columns:
+                phys_col = "temp_max"
+            elif col_name == "ml_pred_min" and "temp_min" in df_forecast.columns:
+                phys_col = "temp_min"
+            elif col_name == "ml_pred_precipitation" and "precipitation" in df_forecast.columns:
+                phys_col = "precipitation"
+            elif col_name == "ml_pred_wind_speed" and "wind_speed" in df_forecast.columns:
+                phys_col = "wind_speed"
+
+            if phys_col is not None and not df_forecast[phys_col].isna().all():
+                phys_vals = pd.to_numeric(df_forecast[phys_col], errors="coerce").to_numpy(dtype=float)
+                vals_finite = np.isfinite(vals)
+                phys_finite = np.isfinite(phys_vals)
+                blended = np.where(
+                    vals_finite & phys_finite,
+                    blend_weights * vals + (1.0 - blend_weights) * phys_vals,
+                    np.where(phys_finite, phys_vals, vals),
+                )
+                df_forecast[col_name] = blended
+            else:
+                df_forecast[col_name] = vals
+
+        # Final physical consistency enforcement on merged forecast
+        if "ml_pred_max" in df_forecast.columns and "ml_pred_min" in df_forecast.columns:
+            df_forecast["ml_pred_max"] = np.maximum(df_forecast["ml_pred_max"], df_forecast["ml_pred_min"] + 2.5)
+            if "ml_pred" in df_forecast.columns:
+                df_forecast["ml_pred"] = np.clip(
+                    df_forecast["ml_pred"],
+                    df_forecast["ml_pred_min"] + 0.8,
+                    df_forecast["ml_pred_max"] - 0.8
+                )
+        if "ml_pred_dew_point" in df_forecast.columns and "ml_pred" in df_forecast.columns:
+            df_forecast["ml_pred_dew_point"] = np.minimum(df_forecast["ml_pred_dew_point"], df_forecast["ml_pred"])
+        if "ml_pred_wind_gusts" in df_forecast.columns and "ml_pred_wind_speed" in df_forecast.columns:
+            df_forecast["ml_pred_wind_gusts"] = np.maximum(df_forecast["ml_pred_wind_gusts"], df_forecast["ml_pred_wind_speed"] * 1.05)
+
+        if not used_global_fallback:
+            # Save the prediction result atomically for plotting / caching
+            pred_dir = os.path.dirname(os.path.abspath(pred_path))
+            os.makedirs(pred_dir, exist_ok=True)
+            fd_p, tmp_pred = tempfile.mkstemp(dir=pred_dir, suffix=".pred.tmp", prefix="pred_")
+            os.close(fd_p)
+            try:
+                df_forecast.to_csv(tmp_pred, index=False)
+                os.replace(tmp_pred, pred_path)
+            except Exception:
+                if os.path.exists(tmp_pred):
+                    try:
+                        os.remove(tmp_pred)
+                    except OSError:
+                        pass
+                raise
+
+            if owns_lock:
+                ml_lock.release_city(ck, status="completed", pod_id=POD_ID)
+                owns_lock = False
+    except Exception:
+        if owns_lock:
+            ml_lock.release_city(ck, status="pending", pod_id=POD_ID)
+            owns_lock = False
+        raise
+
+    if not used_global_fallback:
+        # Trigger AI background pods only when a fine-tuned prediction was persisted
+        trigger_ai_insights(lat, lon, df_forecast)
 
     return df_forecast
 
 
 # ------------------------------------------------------------------ #
-# Chart Generation
-# ------------------------------------------------------------------ #
-
-
-plot_lock = threading.Lock()
-
-
-def generate_forecast_chart(lat: float, lon: float, save_path: str, chart_type: str = "temperature"):
-    """
-    Generates a specific weather forecast plot (temperature, humidity, precipitation, or wind_radiation).
-    """
-    chart_type = chart_type.replace("-", "_").lower().strip()
-    if chart_type not in ALLOWED_CHART_TYPES:
-        raise ValueError(f"Unsupported chart_type '{chart_type}'. Expected one of {sorted(ALLOWED_CHART_TYPES)}")
-
-    with plot_lock:
-        # Load prediction data
-        pred_path = get_data_path(lat, lon) + ".pred"
-        if is_file_fresh(pred_path, max_age_seconds=86400):
-            df_pred = pd.read_csv(pred_path)
-            df_pred["date"] = pd.to_datetime(df_pred["date"])
-        else:
-            df_pred = make_predictions(lat, lon)
-
-        # Load history data (last 14 days)
-        hist_path = get_data_path(lat, lon) + ".hist"
-        if is_file_fresh(hist_path, max_age_seconds=86400):
-            df_hist = pd.read_csv(hist_path)
-            df_hist["date"] = pd.to_datetime(df_hist["date"])
-        else:
-            df_hist = scrape_last_30_days_daily_data(lat, lon)
-
-        df_hist_recent = df_hist.tail(14)
-
-        fig, ax = plt.subplots(figsize=(10, 6))
-        try:
-            if chart_type == "temperature":
-                ax.plot(df_hist_recent["date"], df_hist_recent["temp_mean"],
-                         label="History Mean Temp", color="#3a86c8", linewidth=2, marker="o")
-                ax.plot(df_pred["date"], df_pred["temp_mean"], label="Open-Meteo Mean Temp",
-                         color="#06d6a0", linewidth=1.5, linestyle="--", marker="x")
-                ax.plot(df_pred["date"], df_pred["ml_pred"],
-                         label="ML Predicted Temp", color="#f15bb5", linewidth=2, marker="s")
-                ax.set_ylabel("Temperature (°C)", color="#f15bb5")
-                ax.tick_params(axis='y', labelcolor="#f15bb5")
-
-                # Dew Point & Soil Temp (Twin Axis)
-                ax2 = ax.twinx()
-                if "dew_point" in df_hist_recent.columns:
-                    ax2.plot(df_hist_recent["date"], df_hist_recent["dew_point"],
-                             label="History Dew Point", color="#a2d2ff", linewidth=1.5, linestyle=":")
-                if "ml_pred_dew_point" in df_pred.columns:
-                    ax2.plot(df_pred["date"], df_pred["ml_pred_dew_point"],
-                             label="ML Dew Point", color="#00f5d4", linewidth=1.5, linestyle=":")
-                ax2.set_ylabel("Dew Point (°C)", color="#00f5d4")
-                ax2.tick_params(axis='y', labelcolor="#00f5d4")
-                ax2.grid(False)
-
-                # Soil Temp
-                if "soil_temp" in df_hist_recent.columns:
-                    ax.plot(df_hist_recent["date"], df_hist_recent["soil_temp"],
-                             label="History Soil Temp", color="#fee440", linewidth=1.5, linestyle="-.")
-                if "ml_pred_soil_temp" in df_pred.columns:
-                    ax.plot(df_pred["date"], df_pred["ml_pred_soil_temp"],
-                             label="ML Soil Temp", color="#f15bb5", linewidth=1.5, linestyle="-.")
-                ax.set_title("Temperature, Dew Point & Soil Temp (°C)", fontsize=11, fontweight="bold")
-                # Merge legends
-                lines, labels = ax.get_legend_handles_labels()
-                lines2, labels2 = ax2.get_legend_handles_labels()
-                ax.legend(lines + lines2, labels + labels2, frameon=True, facecolor="#2a2a35", edgecolor="#444455", fontsize=7, loc="upper left")
-                ax.tick_params(axis='x', rotation=25)
-
-            elif chart_type == "humidity":
-                ax.plot(df_hist_recent["date"], df_hist_recent["humidity_mean"],
-                         label="History Humidity", color="#3a86c8", linewidth=2, marker="o")
-                ax.plot(df_pred["date"], df_pred["humidity_mean"], label="Open-Meteo Humidity",
-                         color="#06d6a0", linewidth=1.5, linestyle="--", marker="x")
-                ax.plot(df_pred["date"], df_pred["ml_pred_humidity"],
-                         label="ML Predicted Humidity", color="#9b5de5", linewidth=2, marker="s")
-                ax.set_ylabel("Relative Humidity (%)", color="#9b5de5")
-                ax.tick_params(axis='y', labelcolor="#9b5de5")
-
-                # Soil Moisture (Twin Axis)
-                ax2 = ax.twinx()
-                if "soil_moisture" in df_hist_recent.columns:
-                    ax2.plot(df_hist_recent["date"], df_hist_recent["soil_moisture"],
-                             label="History Soil Moisture", color="#fee440", linewidth=1.5, marker=".")
-                if "ml_pred_soil_moisture" in df_pred.columns:
-                    ax2.plot(df_pred["date"], df_pred["ml_pred_soil_moisture"],
-                             label="ML Soil Moisture", color="#00f5d4", linewidth=2, marker="s")
-                ax2.set_ylabel("Soil Moisture (m³/m³)", color="#00f5d4")
-                ax2.tick_params(axis='y', labelcolor="#00f5d4")
-                ax2.grid(False)
-
-                ax.set_title("Humidity (%) & Soil Moisture (m³/m³)", fontsize=11, fontweight="bold")
-                lines, labels = ax.get_legend_handles_labels()
-                lines2, labels2 = ax2.get_legend_handles_labels()
-                ax.legend(lines + lines2, labels + labels2, frameon=True, facecolor="#2a2a35", edgecolor="#444455", fontsize=7, loc="upper left")
-                ax.tick_params(axis='x', rotation=25)
-
-            elif chart_type == "precipitation":
-                ax.plot(df_hist_recent["date"], df_hist_recent["precipitation"],
-                         label="History Precipitation", color="#3a86c8", linewidth=2, marker="o")
-                ax.plot(df_pred["date"], df_pred["precipitation"], label="Open-Meteo Precipitation",
-                         color="#06d6a0", linewidth=1.5, linestyle="--", marker="x")
-                ax.plot(df_pred["date"], df_pred["ml_pred_precipitation"],
-                         label="ML Predicted Precipitation", color="#00f5d4", linewidth=2, marker="s")
-                ax.set_ylabel("Precipitation (mm)", color="#00f5d4")
-                ax.tick_params(axis='y', labelcolor="#00f5d4")
-
-                # Snowfall (Twin Axis)
-                ax2 = ax.twinx()
-                if "snowfall" in df_hist_recent.columns:
-                    ax2.plot(df_hist_recent["date"], df_hist_recent["snowfall"],
-                             label="History Snowfall", color="#a2d2ff", linewidth=1.5, marker=".")
-                if "ml_pred_snowfall" in df_pred.columns:
-                    ax2.plot(df_pred["date"], df_pred["ml_pred_snowfall"],
-                             label="ML Snowfall", color="#f15bb5", linewidth=2, marker="s")
-                ax2.set_ylabel("Snowfall (cm)", color="#f15bb5")
-                ax2.tick_params(axis='y', labelcolor="#f15bb5")
-                ax2.grid(False)
-
-                ax.set_title("Precipitation (mm) & Snowfall (cm)", fontsize=11, fontweight="bold")
-                lines, labels = ax.get_legend_handles_labels()
-                lines2, labels2 = ax2.get_legend_handles_labels()
-                ax.legend(lines + lines2, labels + labels2, frameon=True, facecolor="#2a2a35", edgecolor="#444455", fontsize=7, loc="upper left")
-                ax.tick_params(axis='x', rotation=25)
-
-            elif chart_type == "wind_radiation":
-                ax.plot(df_hist_recent["date"], df_hist_recent["wind_speed"] if "wind_speed" in df_hist_recent.columns else np.zeros(len(df_hist_recent)),
-                         label="History Wind Speed", color="#3a86c8", linewidth=2, marker="o")
-                ax.plot(df_pred["date"], df_pred["wind_speed"] if "wind_speed" in df_pred.columns else np.zeros(len(df_pred)),
-                         label="Open-Meteo Wind Speed", color="#06d6a0", linewidth=1.5, linestyle="--", marker="x")
-                ax.plot(df_pred["date"], df_pred["ml_pred_wind_speed"] if "ml_pred_wind_speed" in df_pred.columns else np.zeros(len(df_pred)),
-                         label="ML Predicted Wind Speed", color="#fee440", linewidth=2, marker="s")
-                # Wind Gusts
-                if "wind_gusts" in df_hist_recent.columns:
-                    ax.plot(df_hist_recent["date"], df_hist_recent["wind_gusts"],
-                             label="History Wind Gusts", color="#ff006e", linewidth=1.5, linestyle=":")
-                if "ml_pred_wind_gusts" in df_pred.columns:
-                    ax.plot(df_pred["date"], df_pred["ml_pred_wind_gusts"],
-                             label="ML Wind Gusts", color="#00f5d4", linewidth=1.5, linestyle=":")
-                ax.set_ylabel("Wind / Gusts (km/h)", color="#fee440")
-                ax.tick_params(axis='y', labelcolor="#fee440")
-                
-                # Solar Radiation (Twin Axis)
-                ax2 = ax.twinx()
-                ax2.plot(df_hist_recent["date"], df_hist_recent["shortwave_radiation"] if "shortwave_radiation" in df_hist_recent.columns else np.zeros(len(df_hist_recent)),
-                         label="History Radiation", color="#a2d2ff", linewidth=1, marker=".", alpha=0.6)
-                ax2.plot(df_pred["date"], df_pred["shortwave_radiation"] if "shortwave_radiation" in df_pred.columns else np.zeros(len(df_pred)),
-                         label="Open-Meteo Radiation", color="#00bbf9", linewidth=1, linestyle=":", marker=".", alpha=0.6)
-                ax2.plot(df_pred["date"], df_pred["ml_pred_shortwave_radiation"] if "ml_pred_shortwave_radiation" in df_pred.columns else np.zeros(len(df_pred)),
-                         label="ML Predicted Radiation", color="#f15bb5", linewidth=1.5, marker="s", alpha=0.8)
-                ax2.set_ylabel("Solar Radiation (MJ/m²)", color="#f15bb5")
-                ax2.tick_params(axis='y', labelcolor="#f15bb5")
-                ax2.grid(False) # avoid overlapping grid lines
-                
-                ax.set_title("Wind/Gusts (km/h) & Radiation (MJ/m²)", fontsize=11, fontweight="bold")
-                
-                # Merge legends for twin axis
-                lines, labels = ax.get_legend_handles_labels()
-                lines2, labels2 = ax2.get_legend_handles_labels()
-                ax.legend(lines + lines2, labels + labels2, frameon=True, facecolor="#2a2a35", edgecolor="#444455", fontsize=7, loc="upper left")
-                ax.tick_params(axis='x', rotation=25)
-
-            plt.tight_layout()
-            plt.savefig(save_path, facecolor="#1e1e24", edgecolor="none")
-            print(f"Chart saved successfully to {save_path}")
-        finally:
-            plt.close(fig)
+# generate_forecast_chart is imported from visualizer
 

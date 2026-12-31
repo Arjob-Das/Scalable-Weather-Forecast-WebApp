@@ -53,6 +53,8 @@ __pycache__/
 **/.pytest_cache/
 .pytest_cache/
 docker_pip_cache/
+docker/torch-base/pip_cache/*
+!docker/torch-base/pip_cache/.gitkeep
 ml-service/pip_cache/*
 !ml-service/pip_cache/.gitkeep
 ai-service/pip_cache/*

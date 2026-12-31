@@ -468,6 +468,10 @@ $env:DOCKER_BUILDKIT = "1"
 # Stage training_cities.json for ai-service background crawler
 Copy-Item -Path "$ML_DIR\pretrained\training_cities.json" -Destination "$ROOT\ai-service\training_cities.json" -Force
 
+# Build shared CPU torch-base image required by ml-service/Dockerfile
+& docker build -f "$ROOT\docker\torch-base\Dockerfile" --build-arg USE_CUDA=false --build-arg TORCH_VARIANT=cpu -t scalable-weather-app/torch-base:cpu "$ROOT"
+if ($LASTEXITCODE -ne 0) { throw "torch-base build failed (exit $LASTEXITCODE)" }
+
 $ml_out = "$ROOT\ml_build_out.log";       $ml_err = "$ROOT\ml_build_err.log"
 $ai_out = "$ROOT\ai_build_out.log";       $ai_err = "$ROOT\ai_build_err.log"
 $backend_out = "$ROOT\backend_build_out.log"; $backend_err = "$ROOT\backend_build_err.log"

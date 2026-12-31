@@ -16,8 +16,22 @@ services:
       timeout: 5s
       retries: 5
 
+  # Build-only shared base image; pass `--profile build-only` on older Compose v2 if needed.
+  torch-base:
+    build:
+      context: .
+      dockerfile: docker/torch-base/Dockerfile
+      args:
+        USE_CUDA: "false"
+        TORCH_VARIANT: cpu
+    image: scalable-weather-app/torch-base:cpu
+    profiles: ["build-only"]
+
   ml-service:
-    build: ./ml-service
+    build:
+      context: ./ml-service
+      additional_contexts:
+        "scalable-weather-app/torch-base:cpu": "service:torch-base"
     image: scalable-weather-app/ml-service:latest
     container_name: weather_ml_service
     ports:
@@ -41,7 +55,10 @@ services:
       start_period: 30s
 
   scalable-ml-service-background:
-    build: ./ml-service
+    build:
+      context: ./ml-service
+      additional_contexts:
+        "scalable-weather-app/torch-base:cpu": "service:torch-base"
     image: scalable-weather-app/ml-service:latest
     container_name: weather_ml_service_background
     environment:
@@ -60,7 +77,10 @@ services:
         condition: service_healthy
 
   scalable-ai-service:
-    build: ./ai-service
+    build:
+      context: ./ai-service
+      additional_contexts:
+        "scalable-weather-app/torch-base:cpu": "service:torch-base"
     image: scalable-weather-app/ai-service:latest
     container_name: weather_ai_service
     ports:
@@ -85,7 +105,10 @@ services:
       start_period: 60s
 
   scalable-ai-service-background:
-    build: ./ai-service
+    build:
+      context: ./ai-service
+      additional_contexts:
+        "scalable-weather-app/torch-base:cpu": "service:torch-base"
     image: scalable-weather-app/ai-service:latest
     container_name: weather_ai_service_background
     environment:

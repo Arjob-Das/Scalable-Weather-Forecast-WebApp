@@ -18,8 +18,14 @@ select = ["E4", "E7", "E9", "F"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-# ml-service/model.py configures matplotlib.use("Agg") before importing pyplot/seaborn
+# Runtime/test setup (HF_HOME, matplotlib.use("Agg"), torch threads, sys.path) runs before imports
+"ai-service/app.py" = ["E402"]
+"ai-service/insights_generator.py" = ["E402"]
+"ai-service/tests/*.py" = ["E402"]
 "ml-service/model.py" = ["E402"]
+"ml-service/train_local.py" = ["E402"]
+"ml-service/visualizer.py" = ["E402"]
+"ml-service/tests/*.py" = ["E402"]
 
 [tool.ruff.format]
 quote-style = "double"

@@ -356,6 +356,12 @@ export DOCKER_BUILDKIT=1
 # Stage training_cities.json for ai-service background crawler
 cp "$ML_DIR/pretrained/training_cities.json" "$ROOT/ai-service/training_cities.json"
 
+# Build shared CPU torch-base image required by ml-service/Dockerfile
+docker build -f "$ROOT/docker/torch-base/Dockerfile" \
+    --build-arg USE_CUDA=false \
+    --build-arg TORCH_VARIANT=cpu \
+    -t scalable-weather-app/torch-base:cpu "$ROOT"
+
 ml_log="$ROOT/ml_build.log"
 ai_log="$ROOT/ai_build.log"
 backend_log="$ROOT/backend_build.log"
