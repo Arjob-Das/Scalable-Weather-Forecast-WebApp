@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 from types import ModuleType
 
@@ -73,6 +74,60 @@ def test_pr_policy_blocks_raw_weights_and_secrets_but_allows_lfs(tmp_path: Path)
     assert "Dockerfiles & Compose" in report.flagged_categories
     assert report.conventional_title_ok is True
     assert report.issue_link_present is True
+
+
+def test_pr_policy_blocks_non_ascii_paths_and_symlinked_lfs(tmp_path: Path) -> None:
+    checker = _load_script("check_pr_policy", ".github/scripts/check_pr_policy.py")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test User")
+    git("config", "user.email", "test@example.com")
+
+    lfs_pointer = repo / "real_lfs_pointer.txt"
+    lfs_pointer.write_bytes(
+        b"version https://git-lfs.github.com/spec/v1\n"
+        b"oid sha256:0000000000000000000000000000000000000000000000000000000000000000\n"
+        b"size 12345\n"
+    )
+    git("add", "real_lfs_pointer.txt")
+    git("commit", "-m", "chore: initial commit")
+    base_sha = git("rev-parse", "HEAD")
+
+    git("checkout", "-b", "pr-branch")
+    utf8_weight = repo / "mödël.pth"
+    utf8_weight.write_bytes(b"\x80\x02weights")
+
+    utf8_env_dir = repo / "café"
+    utf8_env_dir.mkdir()
+    utf8_env = utf8_env_dir / ".env"
+    utf8_env.write_text("OPENWEATHER_API_KEY=secret\n", encoding="utf-8")
+
+    symlink_weight = repo / "bad.pth"
+    symlink_weight.symlink_to(lfs_pointer)
+
+    git("add", "mödël.pth", "café/.env", "bad.pth")
+    git("commit", "-m", "test: add non-ascii and symlinked artifacts")
+    head_sha = git("rev-parse", "HEAD")
+
+    changed = checker.get_changed_files(base_sha, head_sha, repo)
+    assert set(changed) == {"mödël.pth", "café/.env", "bad.pth"}
+
+    report = checker.evaluate_policy(changed_files=changed, repo_root=repo)
+    assert report.has_blocking_issues is True
+    assert set(report.blocked_binaries) == {"mödël.pth", "bad.pth"}
+    assert report.blocked_secrets == ["café/.env"]
 
 
 def test_github_yaml_and_release_json_configs_are_valid() -> None:

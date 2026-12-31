@@ -93,7 +93,9 @@ class PolicyReport:
 
 
 def is_git_lfs_pointer(file_path: Path) -> bool:
-    """Return True if file begins with the standard Git LFS pointer header."""
+    """Return True if regular (non-symlink) file begins with the standard Git LFS pointer header."""
+    if file_path.is_symlink():
+        return False
     try:
         with file_path.open("rb") as fh:
             head = fh.read(128)
@@ -103,15 +105,28 @@ def is_git_lfs_pointer(file_path: Path) -> bool:
 
 
 def get_changed_files(base_sha: str, head_sha: str, repo_root: Path) -> list[str]:
-    """Return added, copied, modified, or renamed files on the PR branch (merge-base diff)."""
+    """Return added, copied, modified, or renamed files on the PR branch (merge-base diff).
+
+    Uses `-c core.quotePath=false` and `-z` NUL-delimited output so non-ASCII UTF-8
+    paths, quotes, tabs, and backslashes are never escaped or wrapped in double quotes.
+    """
     proc = subprocess.run(
-        ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base_sha}...{head_sha}"],
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMR",
+            f"{base_sha}...{head_sha}",
+        ],
         cwd=repo_root,
-        text=True,
+        text=False,
         capture_output=True,
         check=True,
     )
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return [entry.decode("utf-8", errors="surrogateescape") for entry in proc.stdout.split(b"\x00") if entry]
 
 
 def evaluate_policy(
@@ -127,15 +142,16 @@ def evaluate_policy(
         norm = rel_path.replace("\\", "/")
         abs_path = repo_root / norm
         suffix = Path(norm).suffix.lower()
+        is_regular_file = abs_path.is_file() and not abs_path.is_symlink()
 
         if any(pat.search(norm) for pat in SECRET_FILE_PATTERNS):
             report.blocked_secrets.append(norm)
 
         if suffix in BANNED_BINARY_EXTENSIONS:
-            if not (abs_path.is_file() and is_git_lfs_pointer(abs_path)):
+            if not (is_regular_file and is_git_lfs_pointer(abs_path)):
                 report.blocked_binaries.append(norm)
 
-        if abs_path.is_file() and not is_git_lfs_pointer(abs_path):
+        if is_regular_file and not is_git_lfs_pointer(abs_path):
             size_bytes = abs_path.stat().st_size
             if size_bytes > max_file_bytes:
                 size_mb = size_bytes / (1024 * 1024)
