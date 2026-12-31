@@ -1,22 +1,38 @@
-# Ignore Python caches & virtual environments
+# Ignore Python cache files
 __pycache__/
-*.py[cod]
-venv/
-.venv/
-pip_cache/
+*.pyc
+*.pyo
+*.pyd
 
-# Ignore version control & IDEs
+# Ignore version control
 .git
 .gitignore
+
+# Ignore IDE files
 .vscode/
 .idea/
 
-# Ignore tests, docs & logs
+# Ignore tests
 tests/
 test_*.py
+.pytest_cache/
+
+# Ignore virtual environments and environment files
+venv/
+.venv/
+*venv*/
+.env
+.env.*
+!.env.example
+
+# Ignore documentation
 *.md
 LICENSE
+
+# Ignore build logs
 *.log
+
+# Ignore temporary files
 *.tmp
 *.bak
 
@@ -25,3 +41,6 @@ shared_db/
 *.db
 *.db-wal
 *.db-shm
+
+# Ignore old uncompressed model cache (only pip_cache is needed)
+# pip_cache is deliberately included (copied during deploy)

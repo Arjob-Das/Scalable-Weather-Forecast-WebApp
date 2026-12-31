@@ -910,7 +910,8 @@ def trigger_ai_insights(lat: float, lon: float, df_forecast=None):
         normalized_type = type_name.replace("-", "_").lower().strip()
         if normalized_type == "wind_radiation":
             wind_vals = _extract_sig_vals(df, "ml_pred_wind_speed")
-            if os.environ.get("AI_INCLUDE_RAD_SIGNATURE", "false").lower() == "true":
+            _rad_env = os.environ.get("AI_INCLUDE_RAD_SIGNATURE", "true").strip().lower()
+            if _rad_env not in ("0", "false", "no", "off"):
                 rad_vals = _extract_sig_vals(df, "ml_pred_shortwave_radiation")
                 if not wind_vals and not rad_vals:
                     return ""

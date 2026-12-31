@@ -77,7 +77,10 @@ services:
         condition: service_healthy
 
   scalable-ai-service:
-    build: ./ai-service
+    build:
+      context: ./ai-service
+      additional_contexts:
+        "scalable-weather-app/torch-base:cpu": "service:torch-base"
     image: scalable-weather-app/ai-service:latest
     container_name: weather_ai_service
     ports:
@@ -102,7 +105,10 @@ services:
       start_period: 60s
 
   scalable-ai-service-background:
-    build: ./ai-service
+    build:
+      context: ./ai-service
+      additional_contexts:
+        "scalable-weather-app/torch-base:cpu": "service:torch-base"
     image: scalable-weather-app/ai-service:latest
     container_name: weather_ai_service_background
     environment:
