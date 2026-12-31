@@ -1,0 +1,182 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python-quality:
+    name: Python (ruff, mypy, pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            ml-service/requirements.txt
+            ai-service/requirements.txt
+
+      - name: Install Python QA & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff mypy pytest pyyaml requests types-PyYAML types-requests
+
+      - name: Lint Python with ruff
+        run: ruff check .
+
+      - name: Type-check typed Python modules with mypy
+        run: mypy
+
+      - name: Run deterministic unit tests (mocked external weather APIs)
+        run: python -m pytest -v
+
+  backend-ci:
+    name: Backend (Spring Boot / Java 21)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          cache: "maven"
+
+      - name: Run backend tests
+        working-directory: backend
+        run: |
+          chmod +x mvnw
+          ./mvnw -B test
+
+  frontend-ci:
+    name: Frontend (ESLint & Vite build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint frontend
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Type-check & build frontend
+        working-directory: frontend
+        run: npm run build
+
+  k8s-and-yaml-lint:
+    name: Infra (yamllint & K8s kubeconform)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install yamllint
+        run: python -m pip install --upgrade pip yamllint
+
+      - name: Lint YAML (k8s, docker-compose, .github)
+        run: yamllint -c .yamllint.yml k8s docker-compose.yml .github
+
+      - name: Render templated Kubernetes manifests
+        run: python3 .github/scripts/render_k8s_ci.py --src k8s --out /tmp/k8s-rendered
+
+      - name: Install kubeconform
+        shell: bash
+        run: |
+          KUBECONFORM_VERSION="v0.6.7"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/bin" kubeconform
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/kubeconform" -v
+
+      - name: Validate Kubernetes manifests with kubeconform
+        run: kubeconform -strict -summary -output pretty /tmp/k8s-rendered
+
+  docker-build:
+    name: Container Build (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [frontend, backend, ml-service, ai-service]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build ${{ matrix.service }} image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          file: ./${{ matrix.service }}/Dockerfile
+          push: false
+          load: false
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope={0}', matrix.service) || '' }}
+
+  ci-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - python-quality
+      - backend-ci
+      - frontend-ci
+      - k8s-and-yaml-lint
+      - docker-build
+    steps:
+      - name: Verify all required CI jobs succeeded
+        env:
+          PYTHON_RESULT: ${{ needs.python-quality.result }}
+          BACKEND_RESULT: ${{ needs.backend-ci.result }}
+          FRONTEND_RESULT: ${{ needs.frontend-ci.result }}
+          K8S_RESULT: ${{ needs.k8s-and-yaml-lint.result }}
+          DOCKER_RESULT: ${{ needs.docker-build.result }}
+        run: |
+          echo "python-quality:    $PYTHON_RESULT"
+          echo "backend-ci:        $BACKEND_RESULT"
+          echo "frontend-ci:       $FRONTEND_RESULT"
+          echo "k8s-and-yaml-lint: $K8S_RESULT"
+          echo "docker-build:      $DOCKER_RESULT"
+          for result in "$PYTHON_RESULT" "$BACKEND_RESULT" "$FRONTEND_RESULT" "$K8S_RESULT" "$DOCKER_RESULT"; do
+            if [ "$result" != "success" ]; then
+              echo "One or more required CI jobs did not succeed." >&2
+              exit 1
+            fi
+          done

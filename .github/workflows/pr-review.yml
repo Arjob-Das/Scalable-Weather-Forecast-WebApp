@@ -1,0 +1,204 @@
+name: PR Review & Policy Guardrails
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  policy-guardrails:
+    name: Path & Artifact Policy Guardrails
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR branch with full history for diff
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Write PR body to temp file
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const body = context.payload.pull_request?.body ?? "";
+            fs.writeFileSync("/tmp/pr_body.txt", body, "utf8");
+
+      - name: Run deterministic policy & binary-artifact guardrails
+        id: policy
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 .github/scripts/check_pr_policy.py \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --pr-title "$PR_TITLE" \
+            --pr-body-file /tmp/pr_body.txt \
+            --report-md /tmp/pr_policy_report.md \
+            --json-out /tmp/pr_policy_report.json
+
+      - name: Append report to job summary
+        if: always()
+        run: |
+          if [ -f /tmp/pr_policy_report.md ]; then
+            cat /tmp/pr_policy_report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Post or update sticky PR guardrail comment
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            if (!fs.existsSync("/tmp/pr_policy_report.md")) return;
+            const body = fs.readFileSync("/tmp/pr_policy_report.md", "utf8");
+            const marker = "<!-- pr-policy-guardrails -->";
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
+      - name: Enforce blocking artifact & secret hygiene gate
+        if: steps.policy.outcome == 'failure'
+        run: |
+          echo "Blocking policy violation detected (binary weights, secrets, or oversized blob). See summary above." >&2
+          exit 1
+
+  ai-diff-review:
+    name: Advisory AI Diff Review (Non-Blocking)
+    runs-on: ubuntu-latest
+    # Advisory only: never runs with secrets on fork PRs, and only activates when
+    # repository variable ENABLE_AI_PR_REVIEW == 'true' (otherwise use local IDE/Ollama/Codex).
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.ENABLE_AI_PR_REVIEW == 'true'
+    continue-on-error: true
+    steps:
+      - name: Checkout PR branch with history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate bounded git diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff --unified=3 "$BASE_SHA...$HEAD_SHA" -- . ':!ml-service/worldcities.csv' ':!frontend/package-lock.json' \
+            > /tmp/pr_diff_full.patch
+          head -c 24000 /tmp/pr_diff_full.patch > /tmp/pr_diff.patch
+
+      - name: Run advisory LLM diff review (OpenAI-compatible endpoint)
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.AI_REVIEW_BASE_URL || 'https://api.openai.com/v1' }}
+          OPENAI_MODEL: ${{ vars.AI_REVIEW_MODEL || 'gpt-4.1-mini' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+
+          api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+          if not api_key:
+              print("OPENAI_API_KEY secret not set; skipping advisory AI diff review.")
+              sys.exit(0)
+
+          diff_text = open("/tmp/pr_diff.patch", encoding="utf-8", errors="replace").read().strip()
+          if not diff_text:
+              print("Empty diff after exclusions; skipping AI review.")
+              sys.exit(0)
+
+          payload = {
+              "model": os.environ["OPENAI_MODEL"],
+              "temperature": 0.1,
+              "messages": [
+                  {
+                      "role": "system",
+                      "content": (
+                          "You are an advisory code reviewer for a Python/PyTorch + Spring Boot + "
+                          "React + Kubernetes weather forecasting repo. Inspect ONLY the provided git diff. "
+                          "Report concise, concrete findings in three categories: Security, Race Conditions / "
+                          "Concurrency, and Missing Tests. If there are no material issues, say so briefly."
+                      ),
+                  },
+                  {"role": "user", "content": f"Review this PR git diff:\n\n```diff\n{diff_text}\n```"},
+              ],
+          }
+
+          req = urllib.request.Request(
+              f"{os.environ['OPENAI_BASE_URL'].rstrip('/')}/chat/completions",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "Authorization": f"Bearer {api_key}",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          review = data["choices"][0]["message"]["content"].strip()
+          with open("/tmp/ai_review.md", "w", encoding="utf-8") as fh:
+              fh.write("<!-- advisory-ai-diff-review -->\n## Advisory AI Diff Review (Non-Blocking)\n\n")
+              fh.write(review + "\n")
+          PY
+
+      - name: Post or update advisory AI review comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            if (!fs.existsSync("/tmp/ai_review.md")) return;
+            const body = fs.readFileSync("/tmp/ai_review.md", "utf8");
+            const marker = "<!-- advisory-ai-diff-review -->";
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }

@@ -1,0 +1,190 @@
+name: Release Please & Immutable GHCR Publish
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing SemVer tag to build & publish to GHCR (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    name: Release Please (SemVer PR & GitHub Release)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      upload_url: ${{ steps.release.outputs.upload_url }}
+    steps:
+      # Use RELEASE_PLEASE_TOKEN (scoped PAT or GitHub App token) if you want
+      # CI workflows to trigger automatically on the Release PR; otherwise
+      # falls back to the default short-lived GITHUB_TOKEN.
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  resolve-release:
+    name: Resolve Release Metadata
+    needs: [release-please]
+    if: >-
+      always() && (
+        (github.event_name == 'push' && needs.release-please.outputs.release_created == 'true') ||
+        (github.event_name == 'release' && !endsWith(github.event.release.author.login, '[bot]')) ||
+        github.event_name == 'workflow_dispatch'
+      )
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+    steps:
+      - name: Compute immutable tag, target ref, and lowercase GHCR path
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RP_TAG: ${{ needs.release-please.outputs.tag_name }}
+          REL_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$RP_TAG"
+            CHECKOUT_REF="$GITHUB_SHA"
+          elif [ "$EVENT_NAME" = "release" ]; then
+            TAG="$REL_TAG"
+            CHECKOUT_REF="refs/tags/${REL_TAG}"
+          else
+            TAG="$INPUT_TAG"
+            CHECKOUT_REF="refs/tags/${INPUT_TAG}"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "Could not resolve release tag." >&2
+            exit 1
+          fi
+
+          IMAGE_REPO="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=${CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
+          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
+
+  verify-model-artifact-manifest:
+    name: Verify Model Artifact Checksum Manifest
+    needs: [resolve-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-release.outputs.checkout_ref }}
+
+      - name: Validate model-artifacts.manifest.json schema & checksum format
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import re
+
+          manifest_path = Path("ml-service/model-artifacts.manifest.json")
+          data = json.loads(manifest_path.read_text(encoding="utf-8"))
+          assert "model_version" in data and "artifacts" in data, "Manifest missing required keys"
+          sha_re = re.compile(r"^[0-9a-f]{64}$")
+          placeholders = []
+          for name, meta in data["artifacts"].items():
+              assert "sha256" in meta and "source" in meta, f"Artifact {name} missing sha256/source"
+              digest = meta["sha256"]
+              if digest == "REPLACE_WITH_SHA256_AFTER_TRAINING":
+                  placeholders.append(name)
+              elif not sha_re.match(digest):
+                  raise ValueError(f"Invalid SHA-256 digest for {name}: {digest}")
+          if placeholders:
+              print(f"::warning::Model artifacts still have placeholder digests: {', '.join(placeholders)}. "
+                    "Update ml-service/model-artifacts.manifest.json after uploading weights to GitHub Releases.")
+          print(f"Validated {len(data['artifacts'])} model artifact entries for release {data['model_version']}.")
+          PY
+
+  build-and-push-images:
+    name: Publish GHCR Image (${{ matrix.service }})
+    needs: [resolve-release, verify-model-artifact-manifest]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ghcr-publish-${{ needs.resolve-release.outputs.tag }}-${{ matrix.service }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [frontend, backend, ml-service, ai-service]
+    steps:
+      - name: Checkout exact release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-release.outputs.checkout_ref }}
+
+      - name: Resolve checked-out commit SHA
+        id: rev
+        run: |
+          FULL_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (OIDC / short-lived token)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push immutable SemVer + SHA tags (no mutable latest)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          file: ./${{ matrix.service }}/Dockerfile
+          push: true
+          sbom: true
+          provenance: true
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          tags: |
+            ghcr.io/${{ needs.resolve-release.outputs.image_repo }}/${{ matrix.service }}:${{ needs.resolve-release.outputs.tag }}
+            ghcr.io/${{ needs.resolve-release.outputs.image_repo }}/${{ matrix.service }}:sha-${{ steps.rev.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.rev.outputs.full_sha }}
+            org.opencontainers.image.version=${{ needs.resolve-release.outputs.tag }}
+
+      - name: Attest container build provenance (OIDC)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ needs.resolve-release.outputs.image_repo }}/${{ matrix.service }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

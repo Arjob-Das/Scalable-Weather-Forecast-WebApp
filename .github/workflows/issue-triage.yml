@@ -1,0 +1,165 @@
+name: Issue Triage & Plan Checks
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+  schedule:
+    # Weekly Monday 09:00 UTC stale check for unactioned triage/plan tickets
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  auto-label-and-plan-check:
+    name: Auto-Label & RFC Plan Check
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Route labels and validate RFC plan completeness
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const body = issue.body || "";
+            const { owner, repo } = context.repo;
+            const issue_number = issue.number;
+
+            // Map YAML form selections to consistent area labels
+            const labelCatalog = {
+              "area:backend": { color: "1d76db", description: "Spring Boot / Java 21 backend & PostgreSQL" },
+              "area:frontend": { color: "0e8a16", description: "React / TypeScript / Vite / Nginx UI" },
+              "area:ml": { color: "5319e7", description: "PyTorch WeatherLSTM inference, training & datasets" },
+              "area:ai": { color: "c5def5", description: "Qwen2.5 LLM insights & SQLite cache" },
+              "area:infra": { color: "fbca04", description: "Kubernetes manifests, Dockerfiles & deploy scripts" },
+              "area:ci": { color: "bfd4f2", description: "GitHub Actions CI, PR guardrails & releases" },
+              "type:bug": { color: "d73a4a", description: "Runtime defect or unexpected behavior" },
+              "type:feature": { color: "a2eeef", description: "New feature or architectural RFC plan" },
+              "triage": { color: "ededed", description: "Needs initial maintainer triage" },
+              "needs-plan-review": { color: "d93f0b", description: "RFC / feature plan awaiting architectural review" },
+            };
+
+            const detected = new Set();
+            const lower = body.toLowerCase();
+
+            // Check checked checkboxes or dropdown values from YAML forms
+            const isChecked = (needle) =>
+              new RegExp(`-\\s*\\[x\\][^\\n]*${needle}`, "i").test(body);
+
+            if (isChecked("backend/") || /api \(backend/i.test(body)) detected.add("area:backend");
+            if (isChecked("frontend/") || /frontend \(react/i.test(body)) detected.add("area:frontend");
+            if (
+              isChecked("ml-service/") ||
+              /ml-service \(|trainer \(|train_local\.py|train_city\.py/i.test(body)
+            ) {
+              detected.add("area:ml");
+            }
+            if (isChecked("ai-service/") || /ai-service \(/i.test(body)) detected.add("area:ai");
+            if (
+              isChecked("k8s/") ||
+              isChecked("docker-compose") ||
+              /k8s \(manifests/i.test(body)
+            ) {
+              detected.add("area:infra");
+            }
+            if (isChecked("\\.github/")) detected.add("area:ci");
+
+            const existingLabels = new Set((issue.labels || []).map((l) => l.name));
+            const toAdd = [...detected].filter((l) => !existingLabels.has(l));
+
+            // Ensure target labels exist before applying
+            for (const name of toAdd) {
+              const meta = labelCatalog[name];
+              if (!meta) continue;
+              try {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  color: meta.color,
+                  description: meta.description,
+                });
+              } catch (err) {
+                if (err.status !== 422) {
+                  core.warning(`Could not create label ${name}: ${err.message}`);
+                }
+              }
+            }
+
+            if (toAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number,
+                labels: toAdd,
+              });
+            }
+
+            // For feature plan RFCs, verify core planning sections exist and post a one-time checklist
+            const isPlan = existingLabels.has("needs-plan-review") || existingLabels.has("type:feature");
+            if (isPlan && context.payload.action === "opened") {
+              const requiredHeadings = [
+                "Problem Statement & Scope",
+                "Rollout & Rollback Notes",
+                "Acceptance Criteria & Verification Plan",
+              ];
+              const missing = requiredHeadings.filter((h) => !body.includes(`### ${h}`));
+              const marker = "<!-- issue-triage-plan-check -->";
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number,
+              });
+              if (!comments.some((c) => c.body && c.body.includes(marker))) {
+                const statusLine =
+                  missing.length === 0
+                    ? "All required RFC sections (Scope, Rollout & Rollback, Acceptance Criteria) are present."
+                    : `Missing expected RFC section(s): ${missing.map((m) => `\`${m}\``).join(", ")}.`;
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number,
+                  body: [
+                    marker,
+                    "### Plan Triage Checklist",
+                    statusLine,
+                    "",
+                    "Before moving to implementation:",
+                    "- [ ] Confirm scope & non-goals align with current architecture",
+                    "- [ ] Confirm any API / schema / K8s `__TOKEN__` / `.env.example` deltas",
+                    "- [ ] Confirm rollback path and mocked-API test plan",
+                    "- [ ] Remove `needs-plan-review` once approved",
+                  ].join("\n"),
+                });
+              }
+            }
+
+      - name: Route issue to GitHub Project board (optional)
+        if: vars.PROJECT_URL != ''
+        uses: actions/add-to-project@v1.0.2
+        with:
+          project-url: ${{ vars.PROJECT_URL }}
+          github-token: ${{ secrets.PROJECTS_TOKEN }}
+
+  stale-triage:
+    name: Stale Triage & Plan Check
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark inactive triage / plan issues as stale
+        uses: actions/stale@v9
+        with:
+          days-before-issue-stale: 30
+          days-before-issue-close: 14
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          only-issue-labels: "triage,needs-plan-review"
+          exempt-issue-labels: "pinned,security,priority:high"
+          stale-issue-label: "stale"
+          stale-issue-message: >-
+            This issue has been inactive in triage/plan review for 30 days.
+            Please add an update or reproduction details within 14 days to keep it open.
+          close-issue-message: >-
+            Closing due to inactivity during triage. Reopen anytime with updated context.
