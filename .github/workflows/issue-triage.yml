@@ -10,7 +10,6 @@ on:
 
 permissions:
   issues: write
-  pull-requests: write
 
 jobs:
   auto-label-and-plan-check:
@@ -19,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Route labels and validate RFC plan completeness
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             const issue = context.payload.issue;
@@ -138,7 +137,7 @@ jobs:
 
       - name: Route issue to GitHub Project board (optional)
         if: vars.PROJECT_URL != ''
-        uses: actions/add-to-project@v2.0.1
+        uses: actions/add-to-project@f2c1f1fa649a891be84948ea89b5dfba1526ef05 # v2.0.1
         with:
           project-url: ${{ vars.PROJECT_URL }}
           github-token: ${{ secrets.PROJECTS_TOKEN }}
@@ -149,7 +148,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Mark inactive triage / plan issues as stale
-        uses: actions/stale@v11
+        uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11
         with:
           days-before-issue-stale: 30
           days-before-issue-close: 14

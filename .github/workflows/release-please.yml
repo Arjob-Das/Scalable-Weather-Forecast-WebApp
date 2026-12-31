@@ -29,12 +29,13 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       upload_url: ${{ steps.release.outputs.upload_url }}
     steps:
-      # Use RELEASE_PLEASE_TOKEN (scoped PAT or GitHub App token) if you want
-      # CI workflows to trigger automatically on the Release PR; otherwise
-      # falls back to the default short-lived GITHUB_TOKEN.
+      # Use RELEASE_PLEASE_TOKEN from a GitHub App installation token (whose actor
+      # ends with `[bot]`, avoiding duplicate `release` event triggers) if you want
+      # CI workflows to trigger automatically on the Release PR. Do NOT use a user
+      # PAT here unless the `release: [published]` trigger below is removed.
       - name: Run release-please
         id: release
-        uses: googleapis/release-please-action@v5
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
@@ -94,20 +95,24 @@ jobs:
       contents: read
     steps:
       - name: Checkout target release ref
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.resolve-release.outputs.checkout_ref }}
 
-      - name: Validate model-artifacts.manifest.json schema & checksum format
+      - name: Validate model-artifacts.manifest.json schema, version & checksum format
+        env:
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
         run: |
           python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
           import re
 
           manifest_path = Path("ml-service/model-artifacts.manifest.json")
           data = json.loads(manifest_path.read_text(encoding="utf-8"))
           assert "model_version" in data and "artifacts" in data, "Manifest missing required keys"
+          release_version = os.environ.get("RELEASE_TAG", "").lstrip("v")
           sha_re = re.compile(r"^[0-9a-f]{64}$")
           placeholders = []
           for name, meta in data["artifacts"].items():
@@ -117,6 +122,12 @@ jobs:
                   placeholders.append(name)
               elif not sha_re.match(digest):
                   raise ValueError(f"Invalid SHA-256 digest for {name}: {digest}")
+          if release_version and data["model_version"] != release_version:
+              print(
+                  f"::warning::model_version ({data['model_version']}) differs from "
+                  f"release version ({release_version}). Update ml-service/model-artifacts.manifest.json "
+                  "when publishing new trained checkpoints."
+              )
           if placeholders:
               print(f"::warning::Model artifacts still have placeholder digests: {', '.join(placeholders)}. "
                     "Update ml-service/model-artifacts.manifest.json after uploading weights to GitHub Releases.")
@@ -141,7 +152,7 @@ jobs:
         service: [frontend, backend, ml-service, ai-service]
     steps:
       - name: Checkout exact release ref
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.resolve-release.outputs.checkout_ref }}
 
@@ -154,10 +165,10 @@ jobs:
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GitHub Container Registry (OIDC / short-lived token)
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -165,7 +176,7 @@ jobs:
 
       - name: Build and push immutable SemVer + SHA tags (no mutable latest)
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: ./${{ matrix.service }}
           file: ./${{ matrix.service }}/Dockerfile
@@ -183,7 +194,7 @@ jobs:
             org.opencontainers.image.version=${{ needs.resolve-release.outputs.tag }}
 
       - name: Attest container build provenance (OIDC)
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-name: ghcr.io/${{ needs.resolve-release.outputs.image_repo }}/${{ matrix.service }}
           subject-digest: ${{ steps.build.outputs.digest }}
