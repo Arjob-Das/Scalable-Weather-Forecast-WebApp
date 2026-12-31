@@ -442,6 +442,54 @@ export const FieldDetail = ({
     return traces;
   };
 
+  // Map type to human-readable titles and icons (declared before timeline useEffect)
+  const getFieldInfo = () => {
+    switch (type) {
+      case 'temperature':
+        return {
+          title: 'Temperature Envelope',
+          unit: '°C',
+          description:
+            'Analysis of daily mean, maximum, and minimum temperatures comparing standard models and the PyTorch LSTM neural network predictions.',
+          icon: (
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+          ),
+        };
+      case 'humidity':
+        return {
+          title: 'Relative Humidity',
+          unit: '%',
+          description:
+            'Evaluation of relative atmospheric humidity. Comparing the physical model predictions against the LSTM pre-trained boundary humidity outputs.',
+          icon: (
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/><path d="M2 12h20"/></svg>
+          ),
+        };
+      case 'precipitation':
+        return {
+          title: 'Precipitation Forecast',
+          unit: 'mm',
+          description:
+            'Comparison of total daily precipitation projectives (rainfall/snowmelt) between physical numerical modeling and deep learning predictions.',
+          icon: (
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20 17.58A5 5 0 0 0 18 8h-1.26A8 8 0 1 0 4 16.25"/><path d="M8 16v.01"/><path d="M8 20v.01"/><path d="M12 18v.01"/><path d="M12 22v.01"/><path d="M16 16v.01"/><path d="M16 20v.01"/></svg>
+          ),
+        };
+      case 'wind_radiation':
+        return {
+          title: 'Wind Speed & Solar Radiation',
+          unit: '',
+          description:
+            'Combined analysis of daily maximum wind speed (km/h) and total shortwave solar radiation (MJ/m²) on a dual-axis timeline chart.',
+          icon: (
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9.59 4.59A2 2 0 1 1 11 8H2"/><path d="M12.59 19.41A2 2 0 1 0 14 16H2"/><path d="M15.83 8.24a2.5 2.5 0 1 1 2.33 3.76H2"/></svg>
+          ),
+        };
+    }
+  };
+
+  const info = getFieldInfo();
+
   // Render main timeline chart inside modal
   useEffect(() => {
     if (isOverlayOpen && chartRef.current && plotlyLoaded) {
@@ -704,53 +752,6 @@ export const FieldDetail = ({
     return bullets;
   };
 
-  // Map type to human-readable titles and icons
-  const getFieldInfo = () => {
-    switch (type) {
-      case 'temperature':
-        return {
-          title: 'Temperature Envelope',
-          unit: '°C',
-          description:
-            'Analysis of daily mean, maximum, and minimum temperatures comparing standard models and the PyTorch LSTM neural network predictions.',
-          icon: (
-            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
-          ),
-        };
-      case 'humidity':
-        return {
-          title: 'Relative Humidity',
-          unit: '%',
-          description:
-            'Evaluation of relative atmospheric humidity. Comparing the physical model predictions against the LSTM pre-trained boundary humidity outputs.',
-          icon: (
-            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/><path d="M2 12h20"/></svg>
-          ),
-        };
-      case 'precipitation':
-        return {
-          title: 'Precipitation Forecast',
-          unit: 'mm',
-          description:
-            'Comparison of total daily precipitation projectives (rainfall/snowmelt) between physical numerical modeling and deep learning predictions.',
-          icon: (
-            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20 17.58A5 5 0 0 0 18 8h-1.26A8 8 0 1 0 4 16.25"/><path d="M8 16v.01"/><path d="M8 20v.01"/><path d="M12 18v.01"/><path d="M12 22v.01"/><path d="M16 16v.01"/><path d="M16 20v.01"/></svg>
-          ),
-        };
-      case 'wind_radiation':
-        return {
-          title: 'Wind Speed & Solar Radiation',
-          unit: '',
-          description:
-            'Combined analysis of daily maximum wind speed (km/h) and total shortwave solar radiation (MJ/m²) on a dual-axis timeline chart.',
-          icon: (
-            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9.59 4.59A2 2 0 1 1 11 8H2"/><path d="M12.59 19.41A2 2 0 1 0 14 16H2"/><path d="M15.83 8.24a2.5 2.5 0 1 1 2.33 3.76H2"/></svg>
-          ),
-        };
-    }
-  };
-
-  const info = getFieldInfo();
   const mlData = forecastData?.ml?.predictions || [];
 
   const formatDate = (dateStr: string) => {
