@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.4
 
 # Stage 1: Build the Spring Boot application with cached Maven repository
-FROM maven:3.9.6-eclipse-temurin-21 AS build
+FROM maven:3.10.2-eclipse-temurin-27 AS build
 ARG MVN_THREADS=1
 WORKDIR /app
 
