@@ -41,7 +41,8 @@ def test_cmd_init_env_and_clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     env_path = tmp_path / ".env"
     monkeypatch.setattr(manage_api_keys, "ENV_PATH", str(env_path))
     monkeypatch.setenv("OPENWEATHER_API_KEY", "test_key_only")
-    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    for key in ("POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "CORS_ALLOWED_ORIGINS"):
+        monkeypatch.delenv(key, raising=False)
 
     rc = manage_api_keys.cmd_init_env(argparse.Namespace())
     assert rc == 0

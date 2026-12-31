@@ -28,7 +28,6 @@ train_local.py is run LOCALLY (with CUDA) before the Docker image is built.
 
 import copy
 import datetime
-from email.utils import parsedate_to_datetime
 import json
 import os
 import subprocess
@@ -37,9 +36,17 @@ import tempfile
 import threading
 import time
 
-import requests
 import pandas as pd
 import numpy as np
+import requests
+
+from weather_http import (
+    OPEN_METEO_ARCHIVE_URL,
+    OPEN_METEO_DAILY_PARAM,
+    OPEN_METEO_FORECAST_URL,
+    _utcnow,
+    get_with_rate_limit,
+)
 
 import matplotlib
 matplotlib.use("Agg")
@@ -99,10 +106,6 @@ def resolve_pretrained_file(filename: str) -> str:
     if os.path.exists(baked):
         return baked
     return primary
-
-
-def _utcnow() -> datetime.datetime:
-    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def _atomic_to_csv(df: pd.DataFrame, target_path: str) -> None:
@@ -787,38 +790,6 @@ def train_model(lat: float, lon: float):
 # ------------------------------------------------------------------ #
 
 
-def _parse_retry_after(header_value: str | None, max_wait: float = 60.0) -> float | None:
-    if not header_value:
-        return None
-    try:
-        return max(1.0, min(float(header_value), max_wait))
-    except ValueError:
-        try:
-            dt = parsedate_to_datetime(header_value)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=datetime.timezone.utc)
-            delta = (dt - _utcnow()).total_seconds()
-            return max(1.0, min(delta, max_wait))
-        except Exception:
-            return None
-
-
-def get_with_rate_limit(url: str, params: dict, timeout: float = 15) -> requests.Response:
-    max_retries = 3
-    base_backoff = 2.0
-    max_wait = 60.0
-    for attempt in range(max_retries):
-        response = requests.get(url, params=params, timeout=timeout)
-        if response.status_code == 429:
-            retry_after = _parse_retry_after(response.headers.get("Retry-After"), max_wait=max_wait)
-            sleep_time = retry_after if retry_after is not None else min(max_wait, base_backoff * (2 ** attempt))
-            print(f"[RATE_LIMIT] 429 Error from API. Retrying in {sleep_time:.1f}s (attempt {attempt + 1}/{max_retries})...")
-            time.sleep(sleep_time)
-            continue
-        return response
-    raise requests.HTTPError("Failed after maximum retries due to rate limits (429)")
-
-
 def scrape_last_30_days_daily_data(lat: float, lon: float):
     """
     Fetches daily weather data from the last 90 days using the Open-Meteo Archive API.
@@ -837,13 +808,13 @@ def scrape_last_30_days_daily_data(lat: float, lon: float):
     start_date = (today - datetime.timedelta(days=95)).strftime("%Y-%m-%d")
     end_date = (today - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
-    url = "https://archive-api.open-meteo.com/v1/archive"
+    url = OPEN_METEO_ARCHIVE_URL
     params = {
         "latitude": lat,
         "longitude": lon,
         "start_date": start_date,
         "end_date": end_date,
-        "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,precipitation_sum,wind_speed_10m_max,shortwave_radiation_sum,dew_point_2m_mean,snowfall_sum,wind_gusts_10m_max,soil_temperature_0_to_7cm_mean,soil_moisture_0_to_7cm_mean",
+        "daily": OPEN_METEO_DAILY_PARAM,
         "timezone": "auto"
     }
 
@@ -856,11 +827,11 @@ def scrape_last_30_days_daily_data(lat: float, lon: float):
             raise requests.RequestException(f"Archive API failed with status {response.status_code}")
     except Exception as e:
         print(f"Warning: Archive API failed: {e}. Falling back to Forecast API (past_days)...")
-        url = "https://api.open-meteo.com/v1/forecast"
+        url = OPEN_METEO_FORECAST_URL
         params = {
             "latitude": lat,
             "longitude": lon,
-            "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,precipitation_sum,wind_speed_10m_max,shortwave_radiation_sum,dew_point_2m_mean,snowfall_sum,wind_gusts_10m_max,soil_temperature_0_to_7cm_mean,soil_moisture_0_to_7cm_mean",
+            "daily": OPEN_METEO_DAILY_PARAM,
             "past_days": 90,
             "timezone": "auto"
         }
@@ -908,11 +879,11 @@ def fetch_daily_forecast(lat: float, lon: float, df_hist: pd.DataFrame = None):
     Fetches the 7-day daily forecast from Open-Meteo.
     If it fails, generates a fallback physical forecast from df_hist.
     """
-    url = "https://api.open-meteo.com/v1/forecast"
+    url = OPEN_METEO_FORECAST_URL
     params = {
         "latitude": lat,
         "longitude": lon,
-        "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,precipitation_sum,wind_speed_10m_max,shortwave_radiation_sum,dew_point_2m_mean,snowfall_sum,wind_gusts_10m_max,soil_temperature_0_to_7cm_mean,soil_moisture_0_to_7cm_mean",
+        "daily": OPEN_METEO_DAILY_PARAM,
         "timezone": "auto"
     }
     try:
