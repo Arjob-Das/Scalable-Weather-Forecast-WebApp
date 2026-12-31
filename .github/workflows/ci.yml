@@ -145,6 +145,47 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
+      - name: Check whether shared torch-base image is required
+        id: torch_base
+        run: |
+          if [ -f "docker/torch-base/Dockerfile" ] && \
+             grep -q "scalable-weather-app/torch-base" "${{ matrix.service }}/Dockerfile"; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build shared torch-base:cpu OCI layout (when required)
+        if: steps.torch_base.outputs.needed == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./docker/torch-base/Dockerfile
+          build-args: |
+            USE_CUDA=false
+            TORCH_VARIANT=cpu
+          provenance: false
+          sbom: false
+          outputs: type=oci,dest=/tmp/torch-base.tar
+          cache-from: type=gha,scope=torch-base
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=torch-base' || '' }}
+
+      - name: Unpack torch-base OCI layout for BuildKit context
+        if: steps.torch_base.outputs.needed == 'true'
+        run: |
+          mkdir -p /tmp/torch-base-oci
+          tar -xf /tmp/torch-base.tar -C /tmp/torch-base-oci
+
+      - name: Seed ephemeral CI pretrained placeholders for ml-service validation (push=false only)
+        if: matrix.service == 'ml-service'
+        run: |
+          mkdir -p ml-service/pretrained
+          for f in global_weather_model.pth model_config.json scaler_params.json training_cities.json; do
+            if [ ! -s "ml-service/pretrained/$f" ]; then
+              printf '{}' > "ml-service/pretrained/$f"
+            fi
+          done
+
       - name: Build ${{ matrix.service }} image (no push)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -152,6 +193,7 @@ jobs:
           file: ./${{ matrix.service }}/Dockerfile
           push: false
           load: false
+          build-contexts: ${{ steps.torch_base.outputs.needed == 'true' && 'scalable-weather-app/torch-base:cpu=oci-layout:///tmp/torch-base-oci' || '' }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope={0}', matrix.service) || '' }}
 

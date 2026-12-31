@@ -1478,6 +1478,18 @@ class TestIsCudaOomError(unittest.TestCase):
                 torch_mod=aliased_torch,
             )
         )
+        self.assertTrue(
+            gpu_scheduler.is_cuda_oom_error(
+                AliasedOOM("Simulated CUDA OOM during inference"),
+                torch_mod=aliased_torch,
+            )
+        )
+        self.assertFalse(
+            gpu_scheduler.is_cuda_oom_error(
+                AliasedOOM("DefaultCPUAllocator: simulated CUDA OOM"),
+                torch_mod=aliased_torch,
+            )
+        )
         # Indexed device strings ("cuda:0") and torch.device-like objects (.type="cuda").
         self.assertTrue(
             gpu_scheduler.is_cuda_oom_error(

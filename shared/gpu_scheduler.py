@@ -55,6 +55,7 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _VALID_PREFER_DEVICES = frozenset({"cpu", "cuda", "cuda_if_idle"})
 _DISABLED_CUDA_VISIBLE_VALUES = frozenset({"", "-1", "nodevfiles", "void"})
 _CUDA_OOM_MARKER_RE = re.compile(r"\b(?:cuda|cublas|cudnn|hip|memorypool)\b")
+_OOM_PHRASE_RE = re.compile(r"out of memory|\boom\b")
 _CPU_ALLOCATOR_RE = re.compile(r"\b(?:defaultcpuallocator|cpu)\b")
 _SLOT_FILENAME_RE = re.compile(r"^(ml_bg|ml_active|ai_bg|idle)_slot_\d+\.lock$")
 
@@ -229,7 +230,7 @@ def is_cuda_oom_error(
 
     if is_torch_oom or isinstance(exc, RuntimeError):
         msg = str(exc).lower()
-        if "out of memory" not in msg:
+        if not _OOM_PHRASE_RE.search(msg):
             return False
         if "defaultcpuallocator" in msg:
             return False

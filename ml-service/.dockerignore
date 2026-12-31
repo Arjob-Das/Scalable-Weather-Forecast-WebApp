@@ -1,25 +1,53 @@
-# Ignore Python caches & virtual environments
+# Ignore Python cache files
 __pycache__/
-*.py[cod]
-venv/
-.venv/
-pip_cache/
+*.pyc
+*.pyo
+*.pyd
 
-# Ignore version control & IDEs
+# Ignore version control
 .git
 .gitignore
+
+# Ignore IDE files
 .vscode/
 .idea/
 
-# Ignore tests, docs & logs
+# Ignore tests
 tests/
 test_*.py
+.pytest_cache/
+
+# Ignore virtual environments and environment files
+venv/
+.venv/
+*venv*/
+.env
+.env.*
+!.env.example
+
+# Ignore local SQLite databases
+*.db*
+
+# Ignore documentation
 *.md
 LICENSE
+
+# Ignore build logs
 *.log
+
+# Ignore temporary files
 *.tmp
 *.bak
 
-# Ignore runtime directories mounted as volumes
+# Ignore the models directory (mounted via hostPath at runtime)
 models/
+
+# pip_cache is deliberately included (copied during deploy)
+
+# Exclude training checkpoints — only final model is needed in image
+pretrained/checkpoint_epoch_*.pth
+
+# Exclude local-only training and utility scripts
+train_local.py
+scrape_data.py
 charts/
