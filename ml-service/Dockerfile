@@ -2,7 +2,7 @@
 
 # Stage 1: Build virtual environment with CPU-only PyTorch and ML dependencies.
 # Build tools (build-essential) and pip caches never enter the final runtime image.
-FROM python:3.12-slim AS builder
+FROM python:3.15-slim AS builder
 
 WORKDIR /app
 
@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
 # Stage 2: Minimal runtime image
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 
