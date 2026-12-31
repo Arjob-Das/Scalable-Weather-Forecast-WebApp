@@ -19,15 +19,16 @@ DAILY_FIELDS = [
 
 def fetch_daily_weather(lat: float, lon: float, timeout: float = 5.0) -> dict[str, Any]:
     """Minimal contract client mirroring ml-service Open-Meteo daily forecast requests."""
+    params: dict[str, str | int | float] = {
+        "latitude": lat,
+        "longitude": lon,
+        "daily": ",".join(DAILY_FIELDS),
+        "forecast_days": 7,
+        "timezone": "UTC",
+    }
     resp = requests.get(
         OPEN_METEO_FORECAST_URL,
-        params={
-            "latitude": lat,
-            "longitude": lon,
-            "daily": ",".join(DAILY_FIELDS),
-            "forecast_days": 7,
-            "timezone": "UTC",
-        },
+        params=params,
         timeout=timeout,
     )
     resp.raise_for_status()
