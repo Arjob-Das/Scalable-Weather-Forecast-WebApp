@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1](https://github.com/Arjob-Das/Scalable-Weather-Forecast-WebApp/compare/v0.2.0...v0.2.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **backend:** renormalize backend/mvnw.cmd line endings per .gitattributes ([#44](https://github.com/Arjob-Das/Scalable-Weather-Forecast-WebApp/issues/44)) ([ec21988](https://github.com/Arjob-Das/Scalable-Weather-Forecast-WebApp/commit/ec219886deb9ee38079c9396cef60dd4b706c600))
+* **ci:** harden PR guardrails, pin actions to SHAs, and test real weather HTTP client ([#46](https://github.com/Arjob-Das/Scalable-Weather-Forecast-WebApp/issues/46)) ([c474a52](https://github.com/Arjob-Das/Scalable-Weather-Forecast-WebApp/commit/c474a52136bac734d9221a0c4007c6184d510e44))
+
 ## [0.2.0](https://github.com/Arjob-Das/Scalable-Weather-Forecast-WebApp/compare/v0.1.0...v0.2.0) (2026-12-31)
 
 
