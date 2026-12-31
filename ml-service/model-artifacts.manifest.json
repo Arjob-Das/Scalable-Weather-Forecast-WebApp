@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "model_version": "0.1.0",
+  "storage_policy": "Store trained weights in GitHub Release assets or object storage (never commit .pth/.h5 blobs to main). Record SHA-256 digests below before promoting to staging/prod.",
+  "artifacts": {
+    "global_weather_model.pth": {
+      "source": "github-release:v0.1.0",
+      "sha256": "REPLACE_WITH_SHA256_AFTER_TRAINING",
+      "required": true
+    },
+    "model_config.json": {
+      "source": "github-release:v0.1.0",
+      "sha256": "REPLACE_WITH_SHA256_AFTER_TRAINING",
+      "required": true
+    },
+    "scaler_params.json": {
+      "source": "github-release:v0.1.0",
+      "sha256": "REPLACE_WITH_SHA256_AFTER_TRAINING",
+      "required": true
+    },
+    "training_cities.json": {
+      "source": "github-release:v0.1.0",
+      "sha256": "REPLACE_WITH_SHA256_AFTER_TRAINING",
+      "required": true
+    }
+  }
+}
